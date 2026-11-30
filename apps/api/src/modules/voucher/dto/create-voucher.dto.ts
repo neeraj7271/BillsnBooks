@@ -54,3 +54,22 @@ export class CreateVoucherDto {
   entries!: JournalEntryInputDto[];
 }
 
+
+/** Amend (edit) a posted voucher: type, number series and financial year family stay; content changes. */
+export class AmendVoucherDto {
+  @IsOptional()
+  @IsUUID()
+  branchId?: string;
+
+  @IsDateString()
+  voucherDate!: string;
+
+  @IsOptional()
+  @IsString()
+  narration?: string;
+
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => JournalEntryInputDto)
+  entries!: JournalEntryInputDto[];
+}

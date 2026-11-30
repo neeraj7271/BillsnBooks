@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { UnitOfWorkService } from '../../infrastructure/persistence/unit-of-work/unit-of-work.service';
 import { VoucherService } from '../voucher/voucher.service';
@@ -41,6 +42,7 @@ import {
   SendReminderDto,
 } from '@platform/shared-types';
 import { Decimal } from 'decimal.js';
+import { computeReceivables, daysBetween, todayIso } from '../reports/report-helpers';
 import * as crypto from 'crypto';
 
 Decimal.set({ precision: 28, rounding: Decimal.ROUND_HALF_UP });
@@ -57,67 +59,75 @@ export class CollectionsService {
   // 1. AR AGEING ANALYSIS
   // ==========================================
 
+  /**
+   * Open (unpaid) tax invoices as at a date, with outstanding amounts derived
+   * from the customer ledgers (receipts settle the oldest invoices first).
+   */
+  private async loadOpenInvoices(qr: any, tenantId: string, companyId: string, asOf: string) {
+    const receivables = await computeReceivables(qr, tenantId, companyId, asOf);
+    const open = receivables.filter((r) => r.outstanding > 0.005);
+    if (open.length === 0) return [];
+    const invoices: InvoiceOrmEntity[] = await qr.manager
+      .createQueryBuilder(InvoiceOrmEntity, 'inv')
+      .leftJoinAndSelect('inv.party', 'party')
+      .where('inv.tenant_id = :tenantId', { tenantId })
+      .andWhere('inv.company_id = :companyId', { companyId })
+      .andWhere('inv.id IN (:...ids)', { ids: open.map((o) => o.invoiceId) })
+      .getMany();
+    const byId = new Map(invoices.map((i) => [i.id, i]));
+    return open
+      .map((r) => ({
+        ...r,
+        invoice: byId.get(r.invoiceId)!,
+        // Ageing is measured from the due date: invoices not yet due are "current".
+        overdueDays: Math.max(0, daysBetween(r.dueDate, asOf)),
+        ageDays: Math.max(0, daysBetween(r.date, asOf)),
+      }))
+      .filter((r) => r.invoice)
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+
+  private bucketOf(overdueDays: number): 'current0To30' | 'days31To60' | 'days61To90' | 'days90Plus' {
+    if (overdueDays <= 30) return 'current0To30';
+    if (overdueDays <= 60) return 'days31To60';
+    if (overdueDays <= 90) return 'days61To90';
+    return 'days90Plus';
+  }
+
   async getArAgeingSummary(
     tenantId: string,
     companyId: string,
     asOfDateStr?: string,
   ): Promise<ArAgeingSummaryDto> {
-    const asOfDate = asOfDateStr ? new Date(asOfDateStr) : new Date();
-
+    const asOf = asOfDateStr || todayIso();
     return this.uow.executeInTransaction(async (qr) => {
-      // Find all issued/open invoices
-      const invoices = await qr.manager
-        .createQueryBuilder(InvoiceOrmEntity, 'inv')
-        .leftJoinAndSelect('inv.party', 'party')
-        .where('inv.tenant_id = :tenantId', { tenantId })
-        .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere('inv.status = :status', { status: InvoiceStatus.ISSUED })
-        .getMany();
-
+      const open = await this.loadOpenInvoices(qr, tenantId, companyId, asOf);
+      const totals = {
+        current0To30: new Decimal(0),
+        days31To60: new Decimal(0),
+        days61To90: new Decimal(0),
+        days90Plus: new Decimal(0),
+      };
       let totalOutstanding = new Decimal(0);
-      let current0To30 = new Decimal(0);
-      let days31To60 = new Decimal(0);
-      let days61To90 = new Decimal(0);
-      let days90Plus = new Decimal(0);
-      let totalWeightedDays = new Decimal(0);
-
-      const partiesSet = new Set<string>();
-
-      for (const inv of invoices) {
-        partiesSet.add(inv.partyId);
-        const amount = new Decimal(inv.totalAmount || 0);
-        totalOutstanding = totalOutstanding.plus(amount);
-
-        const invDate = new Date(inv.invoiceDate);
-        const diffMs = asOfDate.getTime() - invDate.getTime();
-        const ageDays = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-
-        totalWeightedDays = totalWeightedDays.plus(amount.times(ageDays));
-
-        if (ageDays <= 30) {
-          current0To30 = current0To30.plus(amount);
-        } else if (ageDays <= 60) {
-          days31To60 = days31To60.plus(amount);
-        } else if (ageDays <= 90) {
-          days61To90 = days61To90.plus(amount);
-        } else {
-          days90Plus = days90Plus.plus(amount);
-        }
+      let weightedAge = new Decimal(0);
+      const parties = new Set<string>();
+      for (const r of open) {
+        parties.add(r.partyId);
+        totalOutstanding = totalOutstanding.plus(r.outstanding);
+        weightedAge = weightedAge.plus(new Decimal(r.outstanding).times(r.ageDays));
+        const b = this.bucketOf(r.overdueDays);
+        totals[b] = totals[b].plus(r.outstanding);
       }
-
-      const dso = totalOutstanding.isZero()
-        ? 0
-        : Math.round(totalWeightedDays.dividedBy(totalOutstanding).toNumber());
-
       return {
         totalOutstanding: totalOutstanding.toFixed(2),
-        current0To30: current0To30.toFixed(2),
-        days31To60: days31To60.toFixed(2),
-        days61To90: days61To90.toFixed(2),
-        days90Plus: days90Plus.toFixed(2),
-        dsoDays: dso,
-        partiesCount: partiesSet.size,
-        asOfDate: asOfDate.toISOString().split('T')[0],
+        current0To30: totals.current0To30.toFixed(2),
+        days31To60: totals.days31To60.toFixed(2),
+        days61To90: totals.days61To90.toFixed(2),
+        days90Plus: totals.days90Plus.toFixed(2),
+        // Amount-weighted average age of what is still unpaid.
+        dsoDays: totalOutstanding.isZero() ? 0 : Math.round(weightedAge.dividedBy(totalOutstanding).toNumber()),
+        partiesCount: parties.size,
+        asOfDate: asOf,
       };
     });
   }
@@ -127,92 +137,46 @@ export class CollectionsService {
     companyId: string,
     asOfDateStr?: string,
   ): Promise<PartyAgeingDto[]> {
-    const asOfDate = asOfDateStr ? new Date(asOfDateStr) : new Date();
-
+    const asOf = asOfDateStr || todayIso();
     return this.uow.executeInTransaction(async (qr) => {
-      const invoices = await qr.manager
-        .createQueryBuilder(InvoiceOrmEntity, 'inv')
-        .leftJoinAndSelect('inv.party', 'party')
-        .where('inv.tenant_id = :tenantId', { tenantId })
-        .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere('inv.status = :status', { status: InvoiceStatus.ISSUED })
-        .orderBy('inv.invoice_date', 'ASC')
-        .getMany();
-
-      const partyMap = new Map<
-        string,
-        {
-          partyId: string;
-          partyName: string;
-          tradeName?: string;
-          gstin?: string;
-          phone?: string;
-          email?: string;
-          totalDue: Decimal;
-          current0To30: Decimal;
-          days31To60: Decimal;
-          days61To90: Decimal;
-          days90Plus: Decimal;
-          oldestInvoiceDate: string;
-          invoicesCount: number;
-        }
-      >();
-
-      for (const inv of invoices) {
-        let entry = partyMap.get(inv.partyId);
+      const open = await this.loadOpenInvoices(qr, tenantId, companyId, asOf);
+      const partyMap = new Map<string, any>();
+      for (const r of open) {
+        const party = r.invoice.party;
+        let entry = partyMap.get(r.partyId);
         if (!entry) {
           entry = {
-            partyId: inv.partyId,
-            partyName: inv.party?.name || 'Unknown Party',
-            tradeName: inv.party?.tradeName,
-            gstin: inv.party?.gstin,
-            phone: inv.party?.phone,
-            email: inv.party?.email,
+            partyId: r.partyId,
+            partyName: party?.name || r.invoice.partyNameSnapshot || 'Unknown Party',
+            tradeName: party?.tradeName,
+            gstin: party?.gstin,
+            phone: party?.phone,
+            email: party?.email,
             totalDue: new Decimal(0),
             current0To30: new Decimal(0),
             days31To60: new Decimal(0),
             days61To90: new Decimal(0),
             days90Plus: new Decimal(0),
-            oldestInvoiceDate: inv.invoiceDate,
+            oldestInvoiceDate: r.date,
             invoicesCount: 0,
           };
-          partyMap.set(inv.partyId, entry);
+          partyMap.set(r.partyId, entry);
         }
-
-        const amount = new Decimal(inv.totalAmount || 0);
-        entry.totalDue = entry.totalDue.plus(amount);
+        entry.totalDue = entry.totalDue.plus(r.outstanding);
+        entry[this.bucketOf(r.overdueDays)] = entry[this.bucketOf(r.overdueDays)].plus(r.outstanding);
         entry.invoicesCount += 1;
-
-        const invDate = new Date(inv.invoiceDate);
-        const diffMs = asOfDate.getTime() - invDate.getTime();
-        const ageDays = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-
-        if (ageDays <= 30) {
-          entry.current0To30 = entry.current0To30.plus(amount);
-        } else if (ageDays <= 60) {
-          entry.days31To60 = entry.days31To60.plus(amount);
-        } else if (ageDays <= 90) {
-          entry.days61To90 = entry.days61To90.plus(amount);
-        } else {
-          entry.days90Plus = entry.days90Plus.plus(amount);
-        }
+        if (r.date < entry.oldestInvoiceDate) entry.oldestInvoiceDate = r.date;
       }
-
-      return Array.from(partyMap.values()).map((p) => ({
-        partyId: p.partyId,
-        partyName: p.partyName,
-        tradeName: p.tradeName,
-        gstin: p.gstin,
-        phone: p.phone,
-        email: p.email,
-        totalDue: p.totalDue.toFixed(2),
-        current0To30: p.current0To30.toFixed(2),
-        days31To60: p.days31To60.toFixed(2),
-        days61To90: p.days61To90.toFixed(2),
-        days90Plus: p.days90Plus.toFixed(2),
-        oldestInvoiceDate: p.oldestInvoiceDate,
-        invoicesCount: p.invoicesCount,
-      }));
+      return Array.from(partyMap.values())
+        .sort((a, b) => b.totalDue.comparedTo(a.totalDue))
+        .map((p) => ({
+          ...p,
+          totalDue: p.totalDue.toFixed(2),
+          current0To30: p.current0To30.toFixed(2),
+          days31To60: p.days31To60.toFixed(2),
+          days61To90: p.days61To90.toFixed(2),
+          days90Plus: p.days90Plus.toFixed(2),
+        }));
     });
   }
 
@@ -221,50 +185,30 @@ export class CollectionsService {
     companyId: string,
     asOfDateStr?: string,
   ): Promise<any[]> {
-    const asOfDate = asOfDateStr ? new Date(asOfDateStr) : new Date();
-
+    const asOf = asOfDateStr || todayIso();
     return this.uow.executeInTransaction(async (qr) => {
-      const invoices = await qr.manager
-        .createQueryBuilder(InvoiceOrmEntity, 'inv')
-        .leftJoinAndSelect('inv.party', 'party')
-        .where('inv.tenant_id = :tenantId', { tenantId })
-        .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere('inv.status = :status', { status: InvoiceStatus.ISSUED })
-        .orderBy('inv.invoice_date', 'ASC')
-        .getMany();
-
-      return invoices.map((inv) => {
-        const dueDate = new Date(inv.dueDate || inv.invoiceDate);
-        const diffMs = asOfDate.getTime() - dueDate.getTime();
-        const overdueDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
+      const open = await this.loadOpenInvoices(qr, tenantId, companyId, asOf);
+      return open.map((r) => {
+        const inv = r.invoice;
         let promiseStatus = 'NO_PROMISE';
         if (inv.promiseToPayDate) {
-          const promiseDate = new Date(inv.promiseToPayDate);
-          const pDiffDays = Math.floor(
-            (asOfDate.getTime() - promiseDate.getTime()) / (1000 * 60 * 60 * 24),
-          );
-          if (pDiffDays > 0) {
-            promiseStatus = 'BROKEN';
-          } else if (pDiffDays === 0) {
-            promiseStatus = 'DUE_TODAY';
-          } else {
-            promiseStatus = 'UPCOMING';
-          }
+          const pDiff = daysBetween(String(inv.promiseToPayDate).slice(0, 10), asOf);
+          promiseStatus = pDiff > 0 ? 'BROKEN' : pDiff === 0 ? 'DUE_TODAY' : 'UPCOMING';
         }
-
         return {
           id: inv.id,
           invoiceNumber: inv.invoiceNumber,
           documentType: inv.documentType || 'TAX_INVOICE',
           partyId: inv.partyId,
-          partyName: inv.party?.name || 'Unknown Customer',
+          partyName: inv.party?.name || inv.partyNameSnapshot || 'Unknown Customer',
           partyGstin: inv.party?.gstin,
           partyPhone: inv.party?.phone,
-          invoiceDate: inv.invoiceDate,
-          dueDate: inv.dueDate,
-          overdueDays: Math.max(0, overdueDays),
-          totalAmount: new Decimal(inv.totalAmount || 0).toFixed(2),
+          invoiceDate: r.date,
+          dueDate: r.dueDate,
+          overdueDays: r.overdueDays,
+          totalAmount: new Decimal(r.amount).toFixed(2),
+          outstandingAmount: new Decimal(r.outstanding).toFixed(2),
+          paidAmount: new Decimal(r.amount).minus(r.outstanding).toFixed(2),
           promiseToPayDate: inv.promiseToPayDate || null,
           promiseToPayNotes: inv.promiseToPayNotes || null,
           promiseStatus,
@@ -653,10 +597,33 @@ export class CollectionsService {
     });
   }
 
+
+  private toPaymentLinkDto(link: PaymentLinkOrmEntity): PaymentLinkDto {
+    return {
+      id: link.id,
+      tenantId: link.tenantId,
+      companyId: link.companyId,
+      invoiceId: link.invoiceId,
+      partyId: link.partyId,
+      partyName: link.party?.name,
+      invoiceNumber: link.invoice?.invoiceNumber,
+      provider: link.provider,
+      linkId: link.linkId,
+      shortUrl: link.shortUrl,
+      amount: link.amount,
+      currency: link.currency,
+      status: link.status,
+      paidAt: link.paidAt ? link.paidAt.toISOString() : undefined,
+      expiresAt: link.expiresAt?.toISOString(),
+      createdAt: link.createdAt.toISOString(),
+    } as PaymentLinkDto;
+  }
+
   async simulatePaymentCallback(
     tenantId: string,
     companyId: string,
     linkId: string,
+    callback?: { signature?: string; amountPaid?: string | number; providerRef?: string },
   ): Promise<PaymentLinkDto> {
     return this.uow.executeInTransaction(async (qr) => {
       const link = await qr.manager.findOne(PaymentLinkOrmEntity, {
@@ -665,6 +632,36 @@ export class CollectionsService {
       });
       if (!link) {
         throw new NotFoundException(`Payment link '${linkId}' not found.`);
+      }
+
+      // SECURITY: when a gateway webhook secret is configured, require and verify
+      // an HMAC-SHA256 signature over "<linkId>|<amountPaid>". This prevents a
+      // caller from spoofing a "paid" callback. (Without a configured secret the
+      // endpoint remains an authenticated internal simulation for testing.)
+      const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET;
+      if (webhookSecret) {
+        const expected = crypto
+          .createHmac('sha256', webhookSecret)
+          .update(`${linkId}|${callback?.amountPaid ?? ''}`)
+          .digest('hex');
+        const provided = callback?.signature || '';
+        const ok =
+          provided.length === expected.length &&
+          crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+        if (!ok) {
+          throw new UnauthorizedException('Invalid payment callback signature.');
+        }
+      }
+
+      // Expiry guard.
+      if (link.expiresAt && new Date() > new Date(link.expiresAt)) {
+        throw new BadRequestException('Payment link has expired.');
+      }
+
+      // Idempotency: a link already marked PAID is returned unchanged so repeated
+      // webhook deliveries do not double-settle.
+      if (link.status === PaymentLinkStatus.PAID) {
+        return this.toPaymentLinkDto(link);
       }
 
       link.status = PaymentLinkStatus.PAID;

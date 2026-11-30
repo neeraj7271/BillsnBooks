@@ -1,0 +1,113 @@
+'use client';
+
+import * as React from 'react';
+import * as ToastPrimitive from '@radix-ui/react-toast';
+import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
+import { cn } from './utils';
+import { ConfirmDialogContainer } from './confirm-dialog';
+
+export type ToastType = 'success' | 'error' | 'warning' | 'info';
+
+export interface ToastItem {
+  id: string;
+  type: ToastType;
+  message: string;
+  duration: number;
+}
+
+type ToastListener = (toasts: ToastItem[]) => void;
+
+let toastsState: ToastItem[] = [];
+const listeners = new Set<ToastListener>();
+
+function notify() {
+  listeners.forEach((listener) => listener([...toastsState]));
+}
+
+export function removeToast(id: string) {
+  toastsState = toastsState.filter((t) => t.id !== id);
+  notify();
+}
+
+function addToast(type: ToastType, message: string, duration: number) {
+  const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const item: ToastItem = { id, type, message, duration };
+  // Max 3 stacked; older toasts collapse
+  toastsState = [item, ...toastsState].slice(0, 3);
+  notify();
+  return id;
+}
+
+export const toast = {
+  success: (msg: string) => addToast('success', msg, 3000),
+  error: (msg: string) => addToast('error', msg, 5000),
+  warning: (msg: string) => addToast('warning', msg, 4000),
+  info: (msg: string) => addToast('info', msg, 4000),
+};
+
+export function Toaster() {
+  const [toasts, setToasts] = React.useState<ToastItem[]>([]);
+
+  React.useEffect(() => {
+    listeners.add(setToasts);
+    setToasts([...toastsState]);
+    return () => {
+      listeners.delete(setToasts);
+    };
+  }, []);
+
+  const getIcon = (type: ToastType) => {
+    switch (type) {
+      case 'success':
+        return <CheckCircle2 className="h-4 w-4 text-status-success shrink-0 mt-0.5" />;
+      case 'error':
+        return <AlertCircle className="h-4 w-4 text-status-danger shrink-0 mt-0.5" />;
+      case 'warning':
+        return <AlertTriangle className="h-4 w-4 text-status-warning shrink-0 mt-0.5" />;
+      case 'info':
+      default:
+        return <Info className="h-4 w-4 text-brand shrink-0 mt-0.5" />;
+    }
+  };
+
+  return (
+    <>
+      <ToastPrimitive.Provider swipeDirection="right">
+        {toasts.map((t) => (
+          <ToastPrimitive.Root
+            key={t.id}
+            duration={t.duration}
+            onOpenChange={(open) => {
+              if (!open) removeToast(t.id);
+            }}
+            data-testid={`toast-${t.type}`}
+            className={cn(
+              'group pointer-events-auto relative flex w-full items-start justify-between gap-3 overflow-hidden rounded-xl border border-subtle bg-surface-raised text-primary p-3.5 shadow-popover transition-all duration-300 ease-out',
+              'data-[state=open]:opacity-100 data-[state=open]:translate-y-0',
+              'data-[state=closed]:opacity-0 data-[state=closed]:translate-y-[-10px]',
+              t.type === 'success' && 'border-l-[4px] border-l-status-success',
+              t.type === 'error' && 'border-l-[4px] border-l-status-danger',
+              t.type === 'warning' && 'border-l-[4px] border-l-status-warning',
+              t.type === 'info' && 'border-l-[4px] border-l-brand'
+            )}
+          >
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              {getIcon(t.type)}
+              <div className="text-xs font-medium text-primary leading-snug break-words">
+                {t.message}
+              </div>
+            </div>
+            <ToastPrimitive.Close
+              aria-label="Close notification"
+              className="rounded-md p-0.5 text-muted hover:text-primary transition-colors shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </ToastPrimitive.Close>
+          </ToastPrimitive.Root>
+        ))}
+        <ToastPrimitive.Viewport className="fixed top-5 right-5 z-[9999] flex max-h-screen w-full flex-col gap-2.5 p-4 pointer-events-none sm:max-w-[400px]" />
+      </ToastPrimitive.Provider>
+      <ConfirmDialogContainer />
+    </>
+  );
+}

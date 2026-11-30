@@ -16,6 +16,8 @@ export async function runSeed() {
     const branchId = 'd0000000-0000-4000-8000-000000000001';
     const fyId = 'e0000000-0000-4000-8000-000000000001';
 
+    await queryRunner.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
+
     // 1. Tenant
     await queryRunner.query(
       `INSERT INTO tenants (id, name, slug, plan)
@@ -150,6 +152,14 @@ export async function runSeed() {
        VALUES ($1, $2, $3, $4, 'LED-HDFC', 'HDFC Bank Current A/c - 5678', 1250000.00, 1250000.00, true)
        ON CONFLICT (id) DO NOTHING;`,
       [bankLedgerId, tenantId, companyId, groupBankId],
+    );
+
+    const capitalLedgerId = '10000000-0000-4000-8000-000000000008';
+    await queryRunner.query(
+      `INSERT INTO ledgers (id, tenant_id, company_id, group_id, code, name, opening_balance, current_balance, is_bank_or_cash)
+       VALUES ($1, $2, $3, $4, 'LED-CAP', 'Opening Balance Equity', 1250000.00, 1250000.00, false)
+       ON CONFLICT (id) DO NOTHING;`,
+      [capitalLedgerId, tenantId, companyId, groupLiabilitiesId],
     );
 
     await queryRunner.query(

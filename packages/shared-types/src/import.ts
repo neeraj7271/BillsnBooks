@@ -34,7 +34,7 @@ export const CANONICAL_IMPORT_FIELDS: CanonicalImportField[] = [
     required: true,
     type: 'string',
     description: 'Invoice number, bill number, or reference identifier',
-    aliases: ['invoice no', 'invoice number', 'inv no', 'bill no', 'voucher no', 'doc no'],
+    aliases: ['invoice no', 'invoice number', 'inv no', 'bill no', 'voucher no', 'doc no', 'cheque / ref no', 'ref no', 'reference no', 'chq / ref no', 'utr'],
   },
   {
     key: 'date',
@@ -124,6 +124,30 @@ export const CANONICAL_IMPORT_FIELDS: CanonicalImportField[] = [
     description: 'Description or notes for the voucher',
     aliases: ['narration', 'remarks', 'description', 'notes', 'memo'],
   },
+  {
+    key: 'taxRate',
+    label: 'GST Rate %',
+    required: false,
+    type: 'number',
+    description: 'GST rate; used to compute taxes when CGST/SGST/IGST columns are absent',
+    aliases: ['tax rate', 'gst rate', 'rate of tax', 'gst %', 'tax %', 'tax rate %'],
+  },
+  {
+    key: 'debitAmount',
+    label: 'Withdrawal (Debit)',
+    required: false,
+    type: 'number',
+    description: 'Bank statement: money paid out of the account',
+    aliases: ['withdrawal', 'withdrawal amt', 'withdrawal (debit)', 'debit', 'debit amount', 'dr amount'],
+  },
+  {
+    key: 'creditAmount',
+    label: 'Deposit (Credit)',
+    required: false,
+    type: 'number',
+    description: 'Bank statement: money received into the account',
+    aliases: ['deposit', 'deposit amt', 'deposit (credit)', 'credit', 'credit amount', 'cr amount'],
+  },
 ];
 
 export interface ColumnMappingConfig {
@@ -143,6 +167,13 @@ export interface ParsedRowData {
   igstAmount?: number;
   totalAmount?: number;
   narration?: string;
+  taxRate?: number;
+  /** Bank statements: CREDIT = money in (receipt), DEBIT = money out (payment). */
+  bankDirection?: 'CREDIT' | 'DEBIT';
+  /** Key used to detect the same document imported twice. */
+  dedupeKey?: string;
+  /** Round-off between the stated total and taxable + taxes (|x| <= 1.00). */
+  roundOff?: number;
   [customField: string]: any;
 }
 
@@ -187,6 +218,7 @@ export interface ImportBatchDTO {
 export interface BulkFixRowsRequest {
   rowIds?: string[]; // If omitted or empty, applies to all matching rows in batch
   targetField: 'partyName' | 'partyGstin' | 'placeOfSupply' | 'hsnCode' | 'matchedLedgerId' | 'recomputeTax';
+  /** rowIds, when given, must belong to the batch. */
   fixValue?: string;
 }
 
