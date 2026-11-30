@@ -81,7 +81,7 @@ export default function TallySettingsPage() {
   const handleDownloadAgent = () => {
     setMessage({
       type: 'success',
-      text: 'Downloading Antigravity Tally Connector Bridge Agent v2.1.0 (.msi installer). Install on Windows Server where Tally is running.',
+      text: 'Downloading BillsNBooks Tally Connector Bridge Agent v2.1.0 (.msi installer). Install on Windows Server where Tally is running.',
     });
   };
 

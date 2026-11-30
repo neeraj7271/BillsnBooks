@@ -52,3 +52,4 @@ playwright-report/
 test-results/
 *.tsbuildinfo
 
+docs/test-plan/TEST-ACCOUNT.local.md

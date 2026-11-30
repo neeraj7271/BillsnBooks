@@ -207,10 +207,11 @@ export const apiClient = {
     return request<any[]>(`/v1/companies/${companyId}/imports`);
   },
 
-  async uploadImportFile(companyId: string = getActiveCompanyId(), file: File, importType: string = 'SALES_REGISTER') {
+  async uploadImportFile(companyId: string = getActiveCompanyId(), file: File, importType: string = 'SALES_REGISTER', bankLedgerId?: string) {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('importType', importType);
+    if (bankLedgerId) formData.append('bankLedgerId', bankLedgerId);
 
     return request<{
       batch: any;
@@ -274,6 +275,13 @@ export const apiClient = {
     });
   },
 
+  async excludeImportRows(companyId: string = getActiveCompanyId(), batchId: string, rowIds: string[]) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/rows/exclude`, {
+      method: 'POST',
+      body: JSON.stringify({ rowIds }),
+    });
+  },
+
   async approveBatch(companyId: string = getActiveCompanyId(), batchId: string) {
     return request<any>(`/v1/companies/${companyId}/imports/${batchId}/approve`, {
       method: 'POST',
@@ -301,13 +309,37 @@ export const apiClient = {
     });
   },
 
-  async autoFixImportGst(companyId: string = getActiveCompanyId(), batchId: string) {
-    return request<{
-      fixedCount: number;
-      batch: any;
-    }>(`/v1/companies/${companyId}/imports/${batchId}/auto-fix-gst`, {
+  async autoFixImportGst(companyId: string = getActiveCompanyId(), batchId: string, rowIds?: string[]) {
+    return request<{ fixedCount: number; batch: any }>(`/v1/companies/${companyId}/imports/${batchId}/auto-fix-gst`, {
       method: 'POST',
+      body: JSON.stringify(rowIds ? { rowIds } : {}),
     });
+  },
+
+  async previewImportGstFix(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<{ changes: any[] }>(`/v1/companies/${companyId}/imports/${batchId}/auto-fix-gst/preview`);
+  },
+
+  /** The invoice / voucher a staged row will become; `patch` checks unsaved edits. Saves nothing. */
+  async previewImportRow(companyId: string = getActiveCompanyId(), batchId: string, rowId: string, patch: Record<string, any> = {}) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/rows/${rowId}/preview`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async getImportLedgerOptions(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<{ companyState: string | null; bankLedgerId: string | null; ledgers: any[]; parties: any[] }>(
+      `/v1/companies/${companyId}/imports/${batchId}/ledger-options`,
+    );
+  },
+
+  async revalidateImportBatch(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/revalidate`, { method: 'POST' });
+  },
+
+  async deleteImportBatch(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<{ deleted: boolean }>(`/v1/companies/${companyId}/imports/${batchId}`, { method: 'DELETE' });
   },
 
   async downloadImportTemplate(type: string, companyId: string = getActiveCompanyId()) {
@@ -325,7 +357,7 @@ export const apiClient = {
   },
 
   async postBatchToLedger(companyId: string = getActiveCompanyId(), batchId: string) {
-    return request<{ batch: any; postedCount: number; failedCount?: number }>(`/v1/companies/${companyId}/imports/${batchId}/post`, {
+    return request<{ batch: any; postedCount: number; failedCount?: number; failures?: { rowId: string; rowIndex: number; error: string }[] }>(`/v1/companies/${companyId}/imports/${batchId}/post`, {
       method: 'POST',
     });
   },
@@ -580,6 +612,23 @@ export const apiClient = {
 
   async getVoucher(companyId: string = getActiveCompanyId(), voucherId: string) {
     return request<any>(`/v1/companies/${companyId}/vouchers/${voucherId}`);
+  },
+
+  /** Edit a posted voucher: reverses it and posts the corrected one, moving linked records across. */
+  async amendVoucher(
+    companyId: string = getActiveCompanyId(),
+    voucherId: string,
+    data: {
+      branchId?: string;
+      voucherDate: string;
+      narration?: string;
+      entries: Array<{ ledgerId: string; entryType: 'DEBIT' | 'CREDIT'; amount: string; narration?: string }>;
+    },
+  ) {
+    return request<any>(`/v1/companies/${companyId}/vouchers/${voucherId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
   },
 
   async reverseVoucher(companyId: string = getActiveCompanyId(), voucherId: string) {
@@ -1923,10 +1972,12 @@ export const apiClient = {
     companyId: string = getActiveCompanyId(),
     fromDate?: string,
     toDate?: string,
+    view: 'summary' | 'advances' | 'receipts' | 'non-purchase' = 'summary',
   ) {
     const q = new URLSearchParams();
     if (fromDate) q.append('fromDate', fromDate);
     if (toDate) q.append('toDate', toDate);
+    if (view !== 'summary') q.append('view', view);
     const qs = q.toString() ? `?${q.toString()}` : '';
     return request<any>(`/v1/companies/${companyId}/reports/payables/summary${qs}`);
   },
@@ -1946,8 +1997,13 @@ export const apiClient = {
   async getLedgerHygiene(
     companyId: string = getActiveCompanyId(),
     hygieneType: string = 'squared-off',
+    fromDate?: string,
+    toDate?: string,
   ) {
-    return request<any>(`/v1/companies/${companyId}/reports/ledger-hygiene?hygieneType=${hygieneType}`);
+    const q = new URLSearchParams({ hygieneType });
+    if (fromDate) q.append('fromDate', fromDate);
+    if (toDate) q.append('toDate', toDate);
+    return request<any>(`/v1/companies/${companyId}/reports/ledger-hygiene?${q.toString()}`);
   },
 
   async downloadReportExport(

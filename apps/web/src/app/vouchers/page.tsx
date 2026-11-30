@@ -12,6 +12,9 @@ import {
   RotateCcw,
   BookOpen,
   ChevronDown,
+  Pencil,
+  Download,
+  Lock,
 } from 'lucide-react';
 import {
   Button,
@@ -32,8 +35,8 @@ import {
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { useTablePagination } from '@/hooks/use-table-pagination';
-import { VoucherDetailsDialog, type VoucherDetail } from './voucher-details-dialog';
-import { NewJvDialog } from './new-jv-dialog';
+import { useRouter } from 'next/navigation';
+import { NewJvDialog, type EditableVoucher } from './new-jv-dialog';
 
 interface VoucherEntry {
   id: string;
@@ -58,6 +61,11 @@ interface Voucher {
   financialYearId?: string;
   entries?: VoucherEntry[];
   createdAt: string;
+  reversalOfId?: string | null;
+  canEdit?: boolean;
+  canReverse?: boolean;
+  lockedReason?: string | null;
+  linkedInvoice?: { id: string; invoiceNumber: string } | null;
 }
 
 export default function VouchersPage() {
@@ -76,9 +84,11 @@ export default function VouchersPage() {
     defaultPageSize: 25,
   });
 
-  // Drill-down Details Dialog
-  const [selectedVoucher, setSelectedVoucher] = useState<VoucherDetail | null>(null);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const router = useRouter();
+
+  // Edit (amend) dialog
+  const [editVoucher, setEditVoucher] = useState<EditableVoucher | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
 
   // Reversal Dialog
   const [reverseOpen, setReverseOpen] = useState(false);
@@ -114,13 +124,18 @@ export default function VouchersPage() {
     }
   };
 
-  const handleOpenDetails = async (v: Voucher) => {
+  const handleOpenDetails = (v: Voucher) => router.push(`/vouchers/${v.id}`);
+
+  // Opens the voucher document and goes straight to Save-as-PDF.
+  const handleDownload = (v: Voucher) => router.push(`/vouchers/${v.id}?print=1`);
+
+  const handleOpenEdit = async (v: Voucher) => {
     try {
       const fresh = await apiClient.getVoucher(activeCompanyId, v.id);
-      setSelectedVoucher(fresh);
-      setDetailsOpen(true);
-    } catch (err: unknown) {
-      toast.error('Failed to load voucher line details');
+      setEditVoucher(fresh);
+      setEditOpen(true);
+    } catch {
+      toast.error('Failed to load voucher for editing');
     }
   };
 
@@ -270,7 +285,28 @@ export default function VouchersPage() {
             Details
           </Button>
 
-          {row.status === 'POSTED' && (
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => handleDownload(row)}
+            leftIcon={<Download className="h-3 w-3" />}
+            title="Download voucher as PDF"
+          >
+            Download
+          </Button>
+
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={row.canEdit === false}
+            title={row.lockedReason || 'Edit voucher'}
+            onClick={() => handleOpenEdit(row)}
+            leftIcon={row.canEdit === false ? <Lock className="h-3 w-3" /> : <Pencil className="h-3 w-3" />}
+          >
+            Edit
+          </Button>
+
+          {row.status === 'POSTED' && row.canReverse && row.canEdit !== false && (
             <Button
               variant="outline"
               size="xs"
@@ -464,10 +500,16 @@ export default function VouchersPage() {
         }}
       />
 
-      <VoucherDetailsDialog
-        open={detailsOpen}
-        onOpenChange={setDetailsOpen}
-        voucher={selectedVoucher}
+      <NewJvDialog
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        editVoucher={editVoucher}
+        branches={branches.map((b: any) => ({ id: b.id, name: b.name || b.branchName }))}
+        financialYears={financialYears}
+        ledgers={ledgers}
+        companyId={activeCompanyId}
+        onSuccess={loadAll}
+        onAmended={(res) => router.push(`/vouchers/${res.id}`)}
       />
 
       <ConfirmDialog

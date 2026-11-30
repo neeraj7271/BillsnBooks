@@ -244,9 +244,10 @@ export default function CashBankAuditSuitePage() {
   };
 
   const banner = getBannerInfo();
-  const remarks = banner.remarks;
-  const actionGuidance = banner.action;
+  const remarks = data?.remarks || banner.remarks;
+  const actionGuidance = data?.actionGuidance || banner.action;
   const rawRows = data?.rows || [];
+  const isNegativeTab = activeTab === 'cash-negative' || activeTab === 'bank-negative';
 
   const filteredRows = useMemo(() => {
     if (!tableSearch.trim()) return rawRows;
@@ -578,81 +579,61 @@ export default function CashBankAuditSuitePage() {
                 <th className="py-2 px-3 w-12 text-center">Sr. No.</th>
                 <th className="py-2 px-3">
                   <div className="flex items-center gap-1">
-                    <span>Ledger Name</span>
-                    <ArrowUpDown className="h-3 w-3 opacity-60" />
-                    <Search className="h-2.5 w-2.5 opacity-40 ml-0.5" />
-                  </div>
-                </th>
-                <th className="py-2 px-3">Primary Group</th>
-                <th className="py-2 px-3 text-right">
-                  <div className="flex items-center justify-end gap-1">
-                    <span>Opening Balance</span>
+                    <span>Date</span>
                     <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </div>
                 </th>
-                <th className="py-2 px-3 text-right">Debit Amount (₹)</th>
-                <th className="py-2 px-3 text-right">Credit Amount (₹)</th>
-                <th className="py-2 px-3 text-right">
-                  <div className="flex items-center justify-end gap-1">
-                    <span>Closing Balance</span>
-                    <ArrowUpDown className="h-3 w-3 opacity-60" />
-                  </div>
-                </th>
-                <th className="py-2 px-3 text-center">Audit Status</th>
+                <th className="py-2 px-3">Account</th>
+                <th className="py-2 px-3">Voucher</th>
+                <th className="py-2 px-3">Counter Account / Person</th>
+                <th className="py-2 px-3">Particulars</th>
+                <th className="py-2 px-3 text-right">Amount (₹)</th>
+                {isNegativeTab && <th className="py-2 px-3 text-right">Day-end Balance (₹)</th>}
+                <th className="py-2 px-3">Finding</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
-              {filteredRows.map((r: any, idx: number) => {
-                const isNegative = Number(r.closingBalance || 0) < 0;
-                return (
-                  <tr key={idx} className="hover:bg-row-hover transition">
-                    <td className="py-2 px-3 text-center text-muted font-mono text-[11px]">{idx + 1}</td>
-                    <td className="py-2 px-3">
-                      <span className="text-brand-text hover:underline font-medium cursor-pointer">
-                        {r.ledgerName}
+              {filteredRows.map((r: any, idx: number) => (
+                <tr key={idx} className="hover:bg-row-hover transition">
+                  <td className="py-2 px-3 text-center text-muted font-mono text-[11px]">{idx + 1}</td>
+                  <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap">{r.date}</td>
+                  <td className="py-2 px-3 font-medium text-primary">{r.accountName}</td>
+                  <td className="py-2 px-3 text-secondary">
+                    <div className="font-mono text-[11px]">{r.voucherNumber || '-'}</div>
+                    <div className="text-[10px] text-muted uppercase">{r.voucherType}</div>
+                  </td>
+                  <td className="py-2 px-3 text-secondary">{r.counterAccountName || '-'}</td>
+                  <td className="py-2 px-3 text-secondary max-w-[240px] truncate" title={r.particulars}>
+                    {r.particulars || '-'}
+                  </td>
+                  <td className="py-2 px-3 text-right font-mono text-[11px] font-semibold">{formatMoney(r.amount || 0)}</td>
+                  {isNegativeTab && (
+                    <td className="py-2 px-3 text-right font-mono text-[11px] font-bold text-status-danger-text">
+                      {formatMoney(r.balanceAfterTransaction || 0)}
+                    </td>
+                  )}
+                  <td className="py-2 px-3">
+                    {r.violationReason ? (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-status-danger-subtle text-status-danger-text border border-status-danger">
+                        {r.violationReason}
                       </span>
-                    </td>
-                    <td className="py-2 px-3 text-secondary">{r.groupName || 'Cash-in-hand'}</td>
-                    <td className="py-2 px-3 text-right font-mono text-[11px]">
-                      {formatMoney(r.openingBalance || 0)}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono text-[11px]">
-                      {formatMoney(r.totalDebit || 0)}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono text-[11px]">
-                      {formatMoney(r.totalCredit || 0)}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono font-bold">
-                      <span className={isNegative ? 'text-status-danger-text' : 'text-primary'}>
-                        {formatMoney(r.closingBalance || 0)}
-                      </span>
-                    </td>
-                    <td className="py-2 px-3 text-center">
-                      {isNegative ? (
-                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-status-danger-subtle text-status-danger-text border border-status-danger/30">
-                          Negative Alert
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-status-success-subtle text-status-success-text border border-status-success/30">
-                          Verified
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-
+                    ) : (
+                      <span className="text-[10px] text-muted">For review</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
               {filteredRows.length === 0 && !loading && (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-muted text-xs">
-                    No negative balance or exception records detected for this audit parameter.
+                  <td colSpan={isNegativeTab ? 9 : 8} className="py-12 text-center text-muted text-xs">
+                    No exceptions found for this check in the selected period.
                   </td>
                 </tr>
               )}
 
               {loading && (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-muted text-xs">
+                  <td colSpan={isNegativeTab ? 9 : 8} className="py-12 text-center text-muted text-xs">
                     <Loader2 className="h-5 w-5 animate-spin mx-auto text-brand-text mb-2" />
                     Auditing cash and bank ledger positions...
                   </td>
@@ -664,10 +645,10 @@ export default function CashBankAuditSuitePage() {
 
         <div className="flex items-center justify-between px-3.5 py-1.5 border-t border-default bg-surface-sunken text-[11px] text-muted shrink-0">
           <div>
-            Showing <span className="font-semibold text-secondary">{filteredRows.length}</span> audited accounts
+            Showing <span className="font-semibold text-secondary">{filteredRows.length}</span> findings
           </div>
           <div className="flex items-center gap-3">
-            <span className="font-mono text-[10px] text-muted uppercase">Section 40A(3) & 269ST Compliant</span>
+            <span className="font-mono text-[10px] text-muted uppercase">Sec 40A(3) / 269ST checks are per person per day</span>
           </div>
         </div>
       </div>

@@ -91,7 +91,6 @@ export default function ChartOfAccountsPage() {
   const [groups, setGroups] = useState<any[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedNature, setSelectedNature] = useState<string>('ALL');
   const [viewMode, setViewMode] = useState<'TREE' | 'FLAT'>('TREE');
@@ -207,7 +206,7 @@ export default function ChartOfAccountsPage() {
     setError(null);
     try {
       const res = await apiClient.seedLedgers(activeCompanyId, template);
-      setSuccess(
+      toast.success(
         `Standard Statutory Chart of Accounts seeded successfully (${res.groupsCreated} groups, ${res.ledgersCreated} ledgers created).`,
       );
       loadData();
@@ -565,13 +564,6 @@ export default function ChartOfAccountsPage() {
         </div>
       )}
 
-      {success && (
-        <div className="p-3.5 rounded-xl bg-status-success-subtle border border-subtle text-xs font-medium text-status-success-text flex items-center justify-between">
-          <span>{success}</span>
-          <button type="button" onClick={() => setSuccess(null)} className="text-status-success-text font-bold ml-2">✕</button>
-        </div>
-      )}
-
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <Card className="p-4 bg-surface border border-subtle rounded-xl shadow-card">
@@ -727,7 +719,7 @@ export default function ChartOfAccountsPage() {
         defaultGroupId={targetGroupId}
         onOpenChange={setLedgerModalOpen}
         onSuccess={(name) => {
-          setSuccess(`Ledger "${name}" created with auto-assigned code.`);
+          toast.success(`Ledger "${name}" created with auto-assigned code.`);
           loadData();
         }}
       />
@@ -738,7 +730,7 @@ export default function ChartOfAccountsPage() {
         defaultParentGroupId={targetGroupId}
         onOpenChange={setGroupModalOpen}
         onSuccess={(name) => {
-          setSuccess(`Group "${name}" created with auto-assigned code.`);
+          toast.success(`Group "${name}" created with auto-assigned code.`);
           loadData();
         }}
       />

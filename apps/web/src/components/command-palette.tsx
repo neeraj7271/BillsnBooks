@@ -430,7 +430,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
             <span>↵ Select</span>
             <span>ESC Close</span>
           </div>
-          <span className="font-mono text-[10px] text-muted">Antigravity Command Palette</span>
+          <span className="font-mono text-[10px] text-muted">BillsNBooks Command Palette</span>
         </div>
       </div>
     </div>

@@ -3,7 +3,7 @@ import { logger } from '@/lib/logger';
 
 import React, { useEffect, useState, useMemo } from 'react';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import {
   Card,
   CardHeader,
@@ -26,14 +26,19 @@ import {
   X,
   HelpCircle,
   ExternalLink,
+  Eye,
+  Trash2,
 } from 'lucide-react';
 import { BackButton } from '@/components/back-button';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { MissingMastersModal } from '@/app/imports/new/missing-masters-modal';
+import { confirmDialog } from '@platform/ui';
+import { GstFixPreviewDialog, InvoicePreviewDialog, RowEditorDialog } from './import-dialogs';
 
 export default function BatchReviewCockpitPage() {
   const params = useParams();
+  const router = useRouter();
   const batchId = params.id as string;
   const { activeCompanyId } = useCompany();
 
@@ -47,18 +52,28 @@ export default function BatchReviewCockpitPage() {
   const [missingMastersOpen, setMissingMastersOpen] = useState(false);
   const [postResult, setPostResult] = useState<{ postedCount: number; failedCount?: number } | null>(null);
 
-  // Inline row editor state
-  const [editingRowId, setEditingRowId] = useState<string | null>(null);
-  const [editDraft, setEditDraft] = useState<Record<string, string>>({});
-  const [savingRow, setSavingRow] = useState(false);
+  const [previewRow, setPreviewRow] = useState<any | null>(null);
+  const [editRow, setEditRow] = useState<any | null>(null);
+  const [gstFixOpen, setGstFixOpen] = useState(false);
+  const [ledgers, setLedgers] = useState<any[]>([]);
+  const [quickMapLedgerId, setQuickMapLedgerId] = useState('');
+  const [postFailures, setPostFailures] = useState<{ rowIndex: number; error: string }[]>([]);
+
+  useEffect(() => {
+    if (!activeCompanyId) return;
+    apiClient
+      .listLedgers(activeCompanyId)
+      .then((list) => setLedgers((list || []).filter((l: any) => l.isActive !== false)))
+      .catch(() => setLedgers([]));
+  }, [activeCompanyId]);
 
   const fetchAllRows = async () => {
-    const first = await apiClient.getImportRows(activeCompanyId, batchId, undefined, 1, 200);
+    const first = await apiClient.getImportRows(activeCompanyId, batchId, undefined, 1, 500);
     const collected = [...(first?.rows || [])];
     const total = first?.total ?? collected.length;
     let nextPage = 2;
-    while (collected.length < total && nextPage <= 25) {
-      const res = await apiClient.getImportRows(activeCompanyId, batchId, undefined, nextPage, 200);
+    while (collected.length < total && nextPage <= 40) {
+      const res = await apiClient.getImportRows(activeCompanyId, batchId, undefined, nextPage, 500);
       if (!res?.rows?.length) break;
       collected.push(...res.rows);
       nextPage += 1;
@@ -69,6 +84,12 @@ export default function BatchReviewCockpitPage() {
   const loadBatchDetails = async () => {
     setLoading(true);
     try {
+      // Re-check rows against current masters first (parties may have been added since the last check).
+      try {
+        await apiClient.revalidateImportBatch(activeCompanyId, batchId);
+      } catch {
+        // Not fatal: show the last saved results.
+      }
       const [batchRes, allRows] = await Promise.all([
         apiClient.getImportBatch(activeCompanyId, batchId),
         fetchAllRows(),
@@ -111,25 +132,95 @@ export default function BatchReviewCockpitPage() {
     (scanData?.missingParties?.length || 0) + (scanData?.missingItems?.length || 0);
 
   const isPosted = batch?.status === 'POSTED' || batch?.status === 'COMPLETED';
+  const isBank = batch?.importType === 'BANK_STATEMENT';
+  const postable = counts.green + counts.blue;
+  const unresolvedIds = rows
+    .filter((r) => !r.generatedVoucherId && (r.validationState === 'RED' || r.validationState === 'YELLOW'))
+    .map((r) => r.id);
+  // Party ledgers for sales/purchase rows; any ledger except banks for bank-statement counter-entries.
+  const mappableLedgers = ledgers.filter((l: any) => {
+    const g = String(l.group?.name || '').toLowerCase();
+    if (isBank) return !l.isBankOrCash;
+    return g.includes('debtor') || g.includes('creditor') || l.isBankOrCash;
+  });
+  const bankLedgers = ledgers.filter((l: any) => l.isBankOrCash);
 
-  const handleAutoFixGst = async () => {
+  const handleExcludeUnresolved = async () => {
+    if (unresolvedIds.length === 0) return;
+    if (!window.confirm(`Exclude ${unresolvedIds.length} unresolved row(s) from this import? They will not be posted.`)) return;
     setProcessing(true);
     setMessage(null);
     try {
-      const res = await apiClient.autoFixImportGst(activeCompanyId, batchId);
-      const allRows = await fetchAllRows();
-      const updatedBatch = await apiClient.getImportBatch(activeCompanyId, batchId);
-      setRows(allRows);
-      setBatch(updatedBatch);
-      const remainingRed = allRows.filter((r) => r.validationState === 'RED').length;
-      setMessage({
-        type: 'success',
-        text: `Fixed ${res.fixedCount} row(s) (converted CGST+SGST ↔ IGST by Place of Supply). ${remainingRed} blocked row(s) still need attention.`,
-      });
+      await apiClient.excludeImportRows(activeCompanyId, batchId, unresolvedIds);
+      await loadBatchDetails();
+      setMessage({ type: 'success', text: `Excluded ${unresolvedIds.length} row(s). The remaining rows can be approved and posted.` });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'GST auto-fix failed';
-      setMessage({ type: 'error', text: `GST auto-fix failed: ${msg}` });
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not exclude rows' });
     } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleChooseBank = async (bankLedgerId: string) => {
+    if (!bankLedgerId) return;
+    setProcessing(true);
+    setMessage(null);
+    try {
+      await apiClient.applyMapping(activeCompanyId, batchId, { ...(batch?.columnMapping || {}), bankLedgerId });
+      await loadBatchDetails();
+      setMessage({ type: 'success', text: 'Bank account set and rows re-validated.' });
+    } catch (err: unknown) {
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not set the bank account' });
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleAutoFixGst = () => setGstFixOpen(true);
+
+  const handleGstFixApplied = async (fixedCount: number) => {
+    await loadBatchDetails();
+    setMessage({ type: 'success', text: `Changed the type of GST on ${fixedCount} row(s). Amounts and totals are unchanged.` });
+  };
+
+  /** Re-scan before opening, so the resolver always reflects the current rows. */
+  const openMasterResolver = async () => {
+    setMessage(null);
+    try {
+      const scan = await apiClient.scanImportMasters(activeCompanyId, batchId);
+      setScanData(scan);
+      setMissingMastersOpen(true);
+    } catch (err: unknown) {
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not scan for missing masters' });
+    }
+  };
+
+  const handleMastersResolved = async (result: any) => {
+    await loadBatchDetails();
+    const created = result?.created || {};
+    const skipped: string[] = created.skipped || [];
+    setMessage({
+      type: 'success',
+      text: `Created ${created.createdParties || 0} part(ies) and ${created.createdItems || 0} item(s)${
+        skipped.length ? `; skipped ${skipped.length} that already exist` : ''
+      }. Rows were re-validated.`,
+    });
+  };
+
+  const handleDeleteImport = async () => {
+    const ok = await confirmDialog({
+      title: 'Delete this import?',
+      description: `"${batch?.fileName}" and its ${rows.length} staged row(s) will be removed. Nothing has been posted from it. You can upload the file again afterwards.`,
+      confirmLabel: 'Delete import',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    setProcessing(true);
+    try {
+      await apiClient.deleteImportBatch(activeCompanyId, batchId);
+      router.push('/imports');
+    } catch (err: unknown) {
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not delete the import' });
       setProcessing(false);
     }
   };
@@ -138,12 +229,16 @@ export default function BatchReviewCockpitPage() {
     setProcessing(true);
     setMessage(null);
     try {
+      const yellowIds = rows.filter((r) => r.validationState === 'YELLOW' && !r.generatedVoucherId).map((r) => r.id);
+      if (!ledgerId || yellowIds.length === 0) return;
       await apiClient.bulkFixRows(activeCompanyId, batchId, {
+        rowIds: yellowIds,
         targetField: 'matchedLedgerId',
         fixValue: ledgerId,
       });
       await loadBatchDetails();
-      setMessage({ type: 'success', text: 'Quick mapping applied to ambiguous rows.' });
+      setQuickMapLedgerId('');
+      setMessage({ type: 'success', text: `Mapped ${yellowIds.length} unmatched row(s) to the selected ledger.` });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Bulk fix failed';
       setMessage({ type: 'error', text: `Bulk fix failed: ${msg}` });
@@ -156,58 +251,24 @@ export default function BatchReviewCockpitPage() {
     setProcessing(true);
     setMessage(null);
     try {
-      if (counts.red > 0) {
-        // Only GREEN rows are posted; if backend blocks approve while RED rows exist, surface clear message
-      }
-      await apiClient.approveBatch(activeCompanyId, batchId);
+      if (batch?.status !== 'APPROVED') await apiClient.approveBatch(activeCompanyId, batchId);
       const res = await apiClient.postBatchToLedger(activeCompanyId, batchId);
       setPostResult({ postedCount: res.postedCount, failedCount: res.failedCount });
+      setPostFailures((res.failures || []).map((f) => ({ rowIndex: f.rowIndex, error: f.error })));
       await loadBatchDetails();
-      setMessage({
-        type: 'success',
-        text: `Posted ${res.postedCount} voucher(s) to the General Ledger!${
-          res.failedCount ? ` (${res.failedCount} failed)` : ''
-        }`,
-      });
+      setMessage(
+        res.failedCount
+          ? {
+              type: 'error',
+              text: `Posted ${res.postedCount} voucher(s); ${res.failedCount} row(s) failed and are marked blocked. Fix them and post again — posted rows will not be duplicated.`,
+            }
+          : { type: 'success', text: `Posted ${res.postedCount} voucher(s) to the General Ledger.` },
+      );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Posting error';
       setMessage({ type: 'error', text: `Posting error: ${msg}` });
     } finally {
       setProcessing(false);
-    }
-  };
-
-  const startEditRow = (row: any) => {
-    setEditingRowId(row.id);
-    setEditDraft({
-      voucherNumber: row.parsedData?.voucherNumber || '',
-      date: row.parsedData?.date || '',
-      partyName: row.parsedData?.partyName || '',
-      partyGstin: row.parsedData?.partyGstin || '',
-      placeOfSupply: row.parsedData?.placeOfSupply || '',
-      taxableAmount: String(row.parsedData?.taxableAmount ?? 0),
-      cgstAmount: String(row.parsedData?.cgstAmount ?? 0),
-      sgstAmount: String(row.parsedData?.sgstAmount ?? 0),
-      igstAmount: String(row.parsedData?.igstAmount ?? 0),
-      totalAmount: String(row.parsedData?.totalAmount ?? 0),
-    });
-  };
-
-  const saveEditRow = async (rowId: string) => {
-    setSavingRow(true);
-    setMessage(null);
-    try {
-      await apiClient.updateImportRow(activeCompanyId, batchId, rowId, editDraft);
-      setEditingRowId(null);
-      await loadBatchDetails();
-      setMessage({ type: 'success', text: 'Row updated and re-validated.' });
-    } catch (err: unknown) {
-      setMessage({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update row',
-      });
-    } finally {
-      setSavingRow(false);
     }
   };
 
@@ -259,14 +320,37 @@ export default function BatchReviewCockpitPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setMissingMastersOpen(true)}
+              onClick={openMasterResolver}
               leftIcon={<Users className="h-3.5 w-3.5 text-brand-text" />}
             >
               Resolve Missing Masters ({missingMastersCount})
             </Button>
           )}
 
-          {counts.red > 0 && !isPosted && (
+          {isBank && !isPosted && (
+            <select
+              aria-label="Bank account for this statement"
+              value={batch?.columnMapping?.bankLedgerId || ''}
+              onChange={(e) => handleChooseBank(e.target.value)}
+              disabled={processing}
+              className="h-8 rounded-md border border-default bg-surface px-2 text-xs text-primary"
+            >
+              <option value="">Bank account…</option>
+              {bankLedgers.map((l: any) => (
+                <option key={l.id} value={l.id}>
+                  {l.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {unresolvedIds.length > 0 && !isPosted && (
+            <Button variant="outline" size="sm" onClick={handleExcludeUnresolved} loading={processing}>
+              Exclude {unresolvedIds.length} unresolved
+            </Button>
+          )}
+
+          {counts.red > 0 && !isPosted && !isBank && (
             <Button
               variant="outline"
               size="sm"
@@ -274,17 +358,23 @@ export default function BatchReviewCockpitPage() {
               loading={processing}
               leftIcon={<Sparkles className="h-3.5 w-3.5 text-status-info-text" />}
             >
-              Auto-Fix Tax Splits
+              Fix GST type
+            </Button>
+          )}
+
+          {!rows.some((r) => r.generatedVoucherId) && batch?.status !== 'POSTING' && (
+            <Button variant="outline" size="sm" onClick={handleDeleteImport} disabled={processing} leftIcon={<Trash2 className="h-3.5 w-3.5 text-status-danger-text" />}>
+              Delete import
             </Button>
           )}
 
           <Tooltip
             content={
-              counts.red > 0
-                ? 'Resolve or auto-fix blocked RED rows before approving and posting.'
-                : counts.green === 0
-                ? 'No GREEN rows ready to post.'
-                : 'Posts only GREEN rows; any unfixed rows remain in the batch for later review.'
+              counts.red > 0 || counts.yellow > 0
+                ? 'Fix or exclude every blocked (RED) and unmatched (YELLOW) row before approving.'
+                : postable === 0
+                ? 'No rows ready to post.'
+                : 'Approves the batch (including high-value BLUE rows) and posts every row as a voucher.'
             }
           >
             <span className="inline-block">
@@ -293,15 +383,36 @@ export default function BatchReviewCockpitPage() {
                 size="sm"
                 onClick={handleApproveAndPost}
                 loading={processing}
-                disabled={isPosted || counts.green === 0 || counts.red > 0}
+                disabled={isPosted || postable === 0 || counts.red > 0 || counts.yellow > 0}
                 leftIcon={<CheckCircle2 className="h-3.5 w-3.5" />}
               >
-                {isPosted ? 'Posted to Books' : `Approve & Post (${counts.green} Vouchers)`}
+                {isPosted ? 'Posted to Books' : `Approve & Post (${postable} Vouchers)`}
               </Button>
             </span>
           </Tooltip>
         </div>
       </div>
+
+      {batch?.status === 'UPLOADED' && (
+        <div className="rounded-xl border border-status-warning bg-status-warning-subtle p-3 text-xs text-status-warning-text flex items-center justify-between gap-3">
+          <span>The columns of this file have not been mapped yet, so no row has been checked.</span>
+          <Button variant="outline" size="xs" onClick={() => router.push(`/imports/new?batchId=${batchId}`)}>
+            Map columns
+          </Button>
+        </div>
+      )}
+
+      {postFailures.length > 0 && (
+        <div className="rounded-xl border border-status-danger bg-status-danger-subtle p-3 text-xs text-status-danger-text space-y-1">
+          <div className="font-semibold">Rows that could not be posted:</div>
+          {postFailures.slice(0, 20).map((f) => (
+            <div key={f.rowIndex}>
+              Row {f.rowIndex}: {f.error}
+            </div>
+          ))}
+          {postFailures.length > 20 && <div>…and {postFailures.length - 20} more (see the RED tab).</div>}
+        </div>
+      )}
 
       {/* Post Success Card */}
       {(isPosted || postResult) && (
@@ -359,7 +470,7 @@ export default function BatchReviewCockpitPage() {
                 {counts.red} row(s) are blocked by statutory or math errors.
               </span>{' '}
               <span className="text-secondary">
-                Click <strong>Auto-Fix Tax Splits</strong> to correct inter/intra-state CGST+SGST ↔ IGST automatically, or click <strong>Edit</strong> on any row below to fix fields inline.
+                Click <strong>Fix GST type</strong> to see and apply the CGST+SGST ↔ IGST corrections, or click <strong>Edit</strong> on any row below to fix fields inline.
               </span>
             </div>
           </div>
@@ -370,7 +481,7 @@ export default function BatchReviewCockpitPage() {
             loading={processing}
             leftIcon={<Sparkles className="h-3.5 w-3.5 text-status-info-text" />}
           >
-            Auto-Fix Tax Splits
+            Fix GST type
           </Button>
         </div>
       )}
@@ -391,7 +502,7 @@ export default function BatchReviewCockpitPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => setMissingMastersOpen(true)}
+            onClick={openMasterResolver}
             leftIcon={<Users className="h-3.5 w-3.5 text-brand-text" />}
           >
             Resolve Missing Masters ({missingMastersCount})
@@ -460,7 +571,7 @@ export default function BatchReviewCockpitPage() {
           </Tooltip>
         </div>
         <span className="text-muted">
-          Approve &amp; Post commits only GREEN rows; unfixed rows remain staged.
+          Every row must be fixed or excluded before posting; approving confirms high-value (BLUE) rows.
         </span>
       </div>
 
@@ -499,19 +610,36 @@ export default function BatchReviewCockpitPage() {
 
         {counts.yellow > 0 && !isPosted && (
           <div className="border-b border-subtle bg-surface-sunken px-4 py-2.5 flex items-center justify-between text-xs">
-            <span className="font-semibold text-secondary">Quick-Map Ambiguous Party Ledgers:</span>
-            <div className="flex gap-2">
+            <span className="font-semibold text-secondary">
+              Map {counts.yellow} unmatched row(s) to a ledger:
+            </span>
+            <div className="flex gap-2 items-center">
+              <select
+                aria-label="Ledger for unmatched rows"
+                value={quickMapLedgerId}
+                onChange={(e) => setQuickMapLedgerId(e.target.value)}
+                className="h-7 rounded-md border border-default bg-surface px-2 text-xs text-primary max-w-[240px]"
+              >
+                <option value="">Choose ledger…</option>
+                {mappableLedgers.map((l: any) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name}
+                    {l.group?.name ? ` (${l.group.name})` : ''}
+                  </option>
+                ))}
+              </select>
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => handleBulkMap('10000000-0000-4000-8000-000000000005')}
+                disabled={!quickMapLedgerId || processing}
+                onClick={() => handleBulkMap(quickMapLedgerId)}
               >
-                Map to Default Customer
+                Apply
               </Button>
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => setMissingMastersOpen(true)}
+                onClick={openMasterResolver}
               >
                 Open Master Resolver
               </Button>
@@ -538,7 +666,6 @@ export default function BatchReviewCockpitPage() {
                 {rows
                   .filter((r) => activeTab === 'ALL' || r.validationState === activeTab)
                   .map((row) => {
-                    const isEditing = editingRowId === row.id;
                     const reasons: string[] = Array.isArray(row.errorReasons) ? row.errorReasons : [];
                     return (
                       <React.Fragment key={row.id}>
@@ -602,130 +729,18 @@ export default function BatchReviewCockpitPage() {
                             </Badge>
                           </td>
                           <td className="py-2.5 px-3 text-right">
-                            {!isPosted && row.validationState !== 'GREEN' && (
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                onClick={() => (isEditing ? setEditingRowId(null) : startEditRow(row))}
-                                leftIcon={<Edit3 className="h-3 w-3" />}
-                              >
-                                {isEditing ? 'Cancel' : 'Edit'}
+                            <div className="flex justify-end gap-1">
+                              <Button variant="ghost" size="xs" onClick={() => setPreviewRow(row)} leftIcon={<Eye className="h-3 w-3" />}>
+                                View
                               </Button>
-                            )}
+                              {!isPosted && !row.generatedVoucherId && batch?.status !== 'UPLOADED' && (
+                                <Button variant="ghost" size="xs" onClick={() => setEditRow(row)} leftIcon={<Edit3 className="h-3 w-3" />}>
+                                  Edit
+                                </Button>
+                              )}
+                            </div>
                           </td>
                         </tr>
-                        {isEditing && (
-                          <tr className="bg-surface-sunken">
-                            <td colSpan={8} className="p-3">
-                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">Invoice / Ref No</label>
-                                  <Input
-                                    size="sm"
-                                    value={editDraft.voucherNumber}
-                                    onChange={(e) => setEditDraft({ ...editDraft, voucherNumber: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">Date (YYYY-MM-DD)</label>
-                                  <Input
-                                    size="sm"
-                                    value={editDraft.date}
-                                    onChange={(e) => setEditDraft({ ...editDraft, date: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">Party Name</label>
-                                  <Input
-                                    size="sm"
-                                    value={editDraft.partyName}
-                                    onChange={(e) => setEditDraft({ ...editDraft, partyName: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">GSTIN</label>
-                                  <Input
-                                    size="sm"
-                                    value={editDraft.partyGstin}
-                                    onChange={(e) => setEditDraft({ ...editDraft, partyGstin: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">POS State (e.g. 07)</label>
-                                  <Input
-                                    size="sm"
-                                    value={editDraft.placeOfSupply}
-                                    onChange={(e) => setEditDraft({ ...editDraft, placeOfSupply: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">Taxable (₹)</label>
-                                  <Input
-                                    size="sm"
-                                    type="number"
-                                    value={editDraft.taxableAmount}
-                                    onChange={(e) => setEditDraft({ ...editDraft, taxableAmount: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">CGST (₹)</label>
-                                  <Input
-                                    size="sm"
-                                    type="number"
-                                    value={editDraft.cgstAmount}
-                                    onChange={(e) => setEditDraft({ ...editDraft, cgstAmount: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">SGST (₹)</label>
-                                  <Input
-                                    size="sm"
-                                    type="number"
-                                    value={editDraft.sgstAmount}
-                                    onChange={(e) => setEditDraft({ ...editDraft, sgstAmount: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">IGST (₹)</label>
-                                  <Input
-                                    size="sm"
-                                    type="number"
-                                    value={editDraft.igstAmount}
-                                    onChange={(e) => setEditDraft({ ...editDraft, igstAmount: e.target.value })}
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-muted block mb-1">Total (₹)</label>
-                                  <Input
-                                    size="sm"
-                                    type="number"
-                                    value={editDraft.totalAmount}
-                                    onChange={(e) => setEditDraft({ ...editDraft, totalAmount: e.target.value })}
-                                  />
-                                </div>
-                              </div>
-                              <div className="flex justify-end gap-2 mt-3">
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  onClick={() => setEditingRowId(null)}
-                                  leftIcon={<X className="h-3 w-3" />}
-                                >
-                                  Cancel
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="primary"
-                                  loading={savingRow}
-                                  onClick={() => saveEditRow(row.id)}
-                                  leftIcon={<Save className="h-3 w-3" />}
-                                >
-                                  Save &amp; Re-validate
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                        )}
                       </React.Fragment>
                     );
                   })}
@@ -741,8 +756,40 @@ export default function BatchReviewCockpitPage() {
         batchId={batchId}
         scanData={scanData}
         onOpenChange={setMissingMastersOpen}
-        onResolved={loadBatchDetails}
+        onResolved={handleMastersResolved}
       />
+
+      <InvoicePreviewDialog
+        open={!!previewRow}
+        onOpenChange={(o) => !o && setPreviewRow(null)}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        row={previewRow}
+        onEdit={
+          !isPosted && previewRow && !previewRow.generatedVoucherId
+            ? () => {
+                const r = previewRow;
+                setPreviewRow(null);
+                setEditRow(r);
+              }
+            : undefined
+        }
+      />
+
+      <RowEditorDialog
+        open={!!editRow}
+        onOpenChange={(o) => !o && setEditRow(null)}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        importType={batch?.importType || 'SALES_REGISTER'}
+        row={editRow}
+        onSaved={async () => {
+          await loadBatchDetails();
+          setMessage({ type: 'success', text: 'Row saved and re-validated.' });
+        }}
+      />
+
+      <GstFixPreviewDialog open={gstFixOpen} onOpenChange={setGstFixOpen} companyId={activeCompanyId} batchId={batchId} importType={batch?.importType || 'SALES_REGISTER'} onApplied={handleGstFixApplied} />
     </div>
   );
 }

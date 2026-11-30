@@ -51,9 +51,15 @@ export default function ProfitAndLossPage() {
       <div className="rounded-xl border border-subtle bg-surface p-4 shadow-card">
         <span className="text-overline uppercase text-muted">Operating Revenue</span>
         <div className="text-h2 text-primary mt-1">
-          <MoneyText amount={Number(data.totalRevenue || 0)} />
+          <MoneyText amount={Number(data.totalTradingIncome ?? data.totalRevenue ?? 0)} />
         </div>
-        <span className="text-caption text-status-success-text">Income accounts</span>
+        <span className="text-caption text-status-success-text">
+          {Number(data.totalOtherIncome || 0) !== 0 ? (
+            <>+ other income <MoneyText amount={Number(data.totalOtherIncome)} /></>
+          ) : (
+            'Sales & direct income'
+          )}
+        </span>
       </div>
       <div className="rounded-xl border border-subtle bg-surface p-4 shadow-card">
         <span className="text-overline uppercase text-muted">Direct Expenses</span>
@@ -67,7 +73,7 @@ export default function ProfitAndLossPage() {
         <div className="text-h2 text-brand-text mt-1">
           <MoneyText amount={Number(data.grossProfit || 0)} />
         </div>
-        <span className="text-caption text-muted">Revenue - Direct Costs</span>
+        <span className="text-caption text-muted">Operating revenue − direct costs</span>
       </div>
       <div className="rounded-xl border border-subtle bg-surface p-4 shadow-card">
         <span className="text-overline uppercase text-muted">Net Profit</span>

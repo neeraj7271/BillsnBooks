@@ -3,6 +3,7 @@ import {
   Post,
   Get,
   Patch,
+  Delete,
   Param,
   Body,
   Query,
@@ -18,6 +19,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ImportService } from './import.service';
 import { ExcelTemplateService, TemplateType } from './excel-template.service';
 import { BulkResolveMastersDto } from './import-masters.service';
+import { IMPORT_MAX_FILE_BYTES } from './file-parser.service';
 import {
   ColumnMappingConfig,
   BulkFixRowsRequest,
@@ -38,12 +40,13 @@ export class ImportController {
   }
 
   @Post('upload')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: IMPORT_MAX_FILE_BYTES, files: 1 } }))
   async uploadFile(
     @Param('companyId') companyId: string,
     @UploadedFile() file: Express.Multer.File,
     @Body('importType') importType: ImportType = ImportType.SALES_REGISTER,
     @Body('branchId') branchId?: string,
+    @Body('bankLedgerId') bankLedgerId?: string,
     @Request() req?: any,
   ) {
     if (!file || !file.buffer) {
@@ -57,8 +60,9 @@ export class ImportController {
       userId,
       file.buffer,
       file.originalname,
-      branchId,
-      importType,
+      branchId || undefined,
+      importType || ImportType.SALES_REGISTER,
+      bankLedgerId || undefined,
     );
 
     return {
@@ -126,7 +130,7 @@ export class ImportController {
       tenantId,
       companyId,
       batchId,
-      status,
+      status && Object.values(RiskApprovalState).includes(status) ? status : undefined,
       parseInt(page, 10),
       parseInt(limit, 10),
     );
@@ -145,11 +149,26 @@ export class ImportController {
     @Request() req?: any,
   ) {
     const { tenantId } = this.getContext(req, companyId);
+    if (!body || typeof body.targetField !== 'string') throw new BadRequestException('targetField is required.');
+    if (body.rowIds !== undefined && !Array.isArray(body.rowIds)) throw new BadRequestException('rowIds must be an array.');
     const batch = await this.importService.bulkFixRows(tenantId, companyId, batchId, body);
     return {
       success: true,
       data: batch,
     };
+  }
+
+  /** Remove staged rows from the batch (they will not be imported). */
+  @Post(':batchId/rows/exclude')
+  async excludeRows(
+    @Param('companyId') companyId: string,
+    @Param('batchId') batchId: string,
+    @Body('rowIds') rowIds: string[],
+    @Request() req?: any,
+  ) {
+    const { tenantId } = this.getContext(req, companyId);
+    const batch = await this.importService.excludeRows(tenantId, companyId, batchId, rowIds);
+    return { success: true, data: batch };
   }
 
   @Patch(':batchId/rows/:rowId')
@@ -187,7 +206,11 @@ export class ImportController {
     @Param('companyId') companyId: string,
     @Param('type') type: TemplateType,
     @Res() res: Response,
+    @Request() req?: any,
   ) {
+    this.getContext(req, companyId);
+    const allowed: TemplateType[] = ['sales-invoices', 'purchase-bills', 'bank-statement', 'parties-master', 'items-master'];
+    if (!allowed.includes(type)) throw new BadRequestException(`Unknown template '${type}'.`);
     const buffer = await this.templateService.generateTemplate(type, companyId);
     res.setHeader(
       'Content-Type',
@@ -229,18 +252,57 @@ export class ImportController {
     };
   }
 
+  /** Dry run of the GST split fix: current vs corrected amounts per row. */
+  @Get(':batchId/auto-fix-gst/preview')
+  async previewAutoFixGst(@Param('companyId') companyId: string, @Param('batchId') batchId: string, @Request() req?: any) {
+    const { tenantId } = this.getContext(req, companyId);
+    return { success: true, data: await this.importService.previewGstFix(tenantId, companyId, batchId) };
+  }
+
   @Post(':batchId/auto-fix-gst')
   async autoFixGst(
     @Param('companyId') companyId: string,
     @Param('batchId') batchId: string,
+    @Body('rowIds') rowIds?: string[],
     @Request() req?: any,
   ) {
     const { tenantId } = this.getContext(req, companyId);
-    const result = await this.importService.autoFixBatchGst(tenantId, companyId, batchId);
-    return {
-      success: true,
-      data: result,
-    };
+    if (rowIds !== undefined && !Array.isArray(rowIds)) throw new BadRequestException('rowIds must be an array.');
+    const result = await this.importService.autoFixBatchGst(tenantId, companyId, batchId, rowIds);
+    return { success: true, data: result };
+  }
+
+  /** The invoice / voucher a row will become (optionally with unsaved edits applied). Saves nothing. */
+  @Post(':batchId/rows/:rowId/preview')
+  async previewRow(
+    @Param('companyId') companyId: string,
+    @Param('batchId') batchId: string,
+    @Param('rowId') rowId: string,
+    @Body() patch: Record<string, any>,
+    @Request() req?: any,
+  ) {
+    const { tenantId } = this.getContext(req, companyId);
+    return { success: true, data: await this.importService.previewRow(tenantId, companyId, batchId, rowId, patch || {}) };
+  }
+
+  @Get(':batchId/ledger-options')
+  async ledgerOptions(@Param('companyId') companyId: string, @Param('batchId') batchId: string, @Request() req?: any) {
+    const { tenantId } = this.getContext(req, companyId);
+    return { success: true, data: await this.importService.ledgerOptions(tenantId, companyId, batchId) };
+  }
+
+  /** Re-check rows against current masters (e.g. after parties were created elsewhere). */
+  @Post(':batchId/revalidate')
+  async revalidate(@Param('companyId') companyId: string, @Param('batchId') batchId: string, @Request() req?: any) {
+    const { tenantId } = this.getContext(req, companyId);
+    return { success: true, data: await this.importService.revalidate(tenantId, companyId, batchId) };
+  }
+
+  /** Delete an import that has not posted anything. */
+  @Delete(':batchId')
+  async deleteBatch(@Param('companyId') companyId: string, @Param('batchId') batchId: string, @Request() req?: any) {
+    const { tenantId } = this.getContext(req, companyId);
+    return { success: true, data: await this.importService.deleteBatch(tenantId, companyId, batchId) };
   }
 
   @Post(':batchId/post')

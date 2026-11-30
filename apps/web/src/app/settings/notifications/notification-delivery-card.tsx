@@ -67,7 +67,7 @@ export function NotificationDeliveryCard({
               <div>
                 <CardTitle className="text-base">Browser Native Push Notifications</CardTitle>
                 <CardDescription>
-                  Receive real-time system alerts on your desktop even when Antigravity Books is not in focus.
+                  Receive real-time system alerts on your desktop even when BillsNBooks is not in focus.
                 </CardDescription>
               </div>
             </div>

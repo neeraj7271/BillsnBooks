@@ -237,11 +237,11 @@ export function Sidebar({
         <div className="h-14 flex items-center justify-between px-4 border-b border-subtle shrink-0">
           <Link href="/" className="flex items-center gap-2.5 min-w-0">
             <div className="h-7 w-7 rounded-lg bg-brand text-inverse flex items-center justify-center font-bold text-xs shrink-0">
-              AB
+              BB
             </div>
             {!collapsed && (
               <div className="min-w-0">
-                <div className="text-sm font-bold text-primary truncate">Antigravity Books</div>
+                <div className="text-sm font-bold text-primary truncate">BillsNBooks</div>
                 {activeCompany?.legalName && (
                   <div className="text-[11px] text-muted truncate">{activeCompany.legalName}</div>
                 )}

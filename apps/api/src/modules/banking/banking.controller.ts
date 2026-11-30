@@ -57,9 +57,9 @@ export class BankingController {
   }
 
   @Get('accounts/:id/brs')
-  async getBRS(@Param('id') bankAccountId: string, @Request() req: any) {
+  async getBRS(@Param('id') bankAccountId: string, @Query('asOfDate') asOfDate: string, @Request() req: any) {
     const { tenantId } = this.getContext(req);
-    return await this.reconService.calculateBRS(tenantId, bankAccountId);
+    return await this.reconService.calculateBRS(tenantId, bankAccountId, asOfDate || undefined);
   }
 
   @Get('accounts/:id/transactions')

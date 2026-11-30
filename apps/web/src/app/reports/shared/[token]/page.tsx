@@ -48,12 +48,9 @@ export default function SharedReportPage() {
     fetchShare();
   }, [token]);
 
+  // Public, token-scoped download: the token identifies the company, report and filters.
   const handleDownload = (format: 'xlsx' | 'pdf') => {
-    const fromDate = shareData?.filters?.fromDate || '';
-    const toDate = shareData?.filters?.toDate || '';
-    const reportKey = shareData?.reportKey || 'CUSTOMER_SALES';
-
-    const url = `${API_BASE_URL}/v1/companies/c0000000-0000-4000-8000-000000000001/reports/${reportKey}/export?format=${format}&fromDate=${fromDate}&toDate=${toDate}`;
+    const url = `${API_BASE_URL}/v1/reports/shared/${encodeURIComponent(token)}/download?format=${format}`;
     window.open(url, '_blank');
   };
 
@@ -176,14 +173,14 @@ export default function SharedReportPage() {
           {/* Legal / Compliance Footnote */}
           <div className="pt-6 border-t border-subtle text-[11px] text-muted leading-relaxed space-y-1">
             <p>
-              This document was generated directly from the Antigravity Enterprise Ledger Engine. The contents are confidential and intended exclusively for the authorized recipient.
+              This document was generated directly from the BillsNBooks Enterprise Ledger Engine. The contents are confidential and intended exclusively for the authorized recipient.
             </p>
           </div>
         </div>
       </div>
 
       <footer className="mt-8 text-center text-xs text-muted">
-        Powered by Antigravity Books · Secure Compliance & Accounting Platform
+        Powered by BillsNBooks · Secure Compliance & Accounting Platform
       </footer>
     </div>
   );

@@ -93,7 +93,7 @@ import { PracticeJobsWorkflowAndClient3601731800000 } from './migrations/1731800
 import { PracticePlatformV2Core1731900000000 } from './migrations/1731900000000-PracticePlatformV2Core';
 import { PracticePlatformV2Phase21732000000000 } from './migrations/1732000000000-PracticePlatformV2Phase2';
 import { TeamAndReviewEngine1732100000000 } from './migrations/1732100000000-TeamAndReviewEngine';
-import { DropApprovalRequestsTable1732200000000 } from './migrations/1732200000000-DropApprovalRequestsTable';
+import { VoucherAmendmentLink1732300000000 } from './migrations/1732300000000-VoucherAmendmentLink';
 
 export const AppDataSource = new DataSource({
   type: 'postgres',
@@ -202,7 +202,7 @@ export const AppDataSource = new DataSource({
     PracticePlatformV2Core1731900000000,
     PracticePlatformV2Phase21732000000000,
     TeamAndReviewEngine1732100000000,
-    DropApprovalRequestsTable1732200000000,
+    VoucherAmendmentLink1732300000000,
   ],
   migrationsRun: false,
 });

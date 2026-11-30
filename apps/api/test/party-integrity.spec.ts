@@ -31,6 +31,13 @@ describe('Party Master, GST Registration, and Snapshot Integrity', () => {
     };
 
     mockQr = {
+      query: jest.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM ledger_groups')) {
+          return [{ id: 'g-deb', parentId: null, name: 'Sundry Debtors', nature: 'ASSET', systemKey: 'GRP_SUNDRY_DEBTORS', tallyName: null, agp: false }];
+        }
+        if (sql.includes('INSERT INTO ledgers')) return [{ id: 'led-own' }];
+        return [];
+      }),
       manager: {
         findOne: jest.fn(),
         count: jest.fn().mockResolvedValue(0),
@@ -95,6 +102,8 @@ describe('Party Master, GST Registration, and Snapshot Integrity', () => {
       expect(res.registrationType).toBe(PartyRegistrationType.UNREGISTERED);
       expect(res.gstin).toBeUndefined();
       expect(res.partyCode).toBe('CUST-0001');
+      // Each party gets its own ledger (never a shared one).
+      expect(mockQr.query).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO ledgers'), expect.arrayContaining(['g-deb', 'CUST-0001', 'Sharma Retail Store']));
 
       // Verify save was called for party_registrations with gstin: null
       const savedRegistration = mockQr.manager.save.mock.calls.find(

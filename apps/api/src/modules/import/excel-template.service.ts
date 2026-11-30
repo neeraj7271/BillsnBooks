@@ -40,20 +40,22 @@ function round2(n: number): number {
 export class ExcelTemplateService {
   constructor(@Optional() private readonly dataSource?: DataSource) {}
 
+  /** Company state used for the sample rows: branch state code, then GSTIN (same rule as validation). */
   private async resolveCompanyState(companyId?: string): Promise<string> {
-    if (!companyId || !this.dataSource) return '07';
+    if (!companyId || !this.dataSource) return '27';
     try {
       const branch = await this.dataSource.getRepository(BranchOrmEntity).findOne({
         where: { companyId },
-        select: ['gstin'],
+        select: ['stateCode', 'gstin'],
+        order: { createdAt: 'ASC' } as any,
       });
-      if (branch?.gstin && branch.gstin.length >= 2) {
-        return branch.gstin.substring(0, 2);
-      }
+      const fromCode = String(branch?.stateCode || '').trim().padStart(2, '0');
+      if (/^\d{2}$/.test(fromCode) && fromCode !== '00') return fromCode;
+      if (branch?.gstin && branch.gstin.length >= 2) return branch.gstin.substring(0, 2);
     } catch {
       // fallback
     }
-    return '07';
+    return '27';
   }
 
   /**

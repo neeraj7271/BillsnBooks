@@ -13,7 +13,7 @@ import {
   CheckCircle2,
   ShieldCheck,
 } from 'lucide-react';
-import { Button, Badge, Card, CardHeader, CardTitle, CardContent, LoadingState, MonoCopyable } from '@platform/ui';
+import { Button, Badge, Card, CardHeader, CardTitle, CardContent, LoadingState, MonoCopyable, toast } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { CompanyDialog } from './company-dialog';
@@ -31,7 +31,6 @@ export default function CompaniesPage() {
   const [companies, setCompanies] = useState<any[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
 
   // Modals state
   const [newCompanyModalOpen, setNewCompanyModalOpen] = useState(false);
@@ -65,7 +64,7 @@ export default function CompaniesPage() {
 
   const handleSwitchWorkingCompany = (companyId: string, legalName: string) => {
     setWorkingCompanyId(companyId);
-    setSuccess(`Active working company switched to "${legalName}". All ledger operations, invoices, and catalog masters are now scoped to this entity.`);
+    toast.success(`Active company switched to "${legalName}".`);
   };
 
   const totalBranches = companies.reduce(
@@ -156,22 +155,6 @@ export default function CompaniesPage() {
           </div>
         </div>
       </div>
-
-      {success && (
-        <div className="p-3.5 rounded-xl bg-status-success-subtle border border-subtle text-xs text-status-success-text font-medium flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-status-success-text shrink-0" />
-            <span>{success}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSuccess(null)}
-            className="text-xs text-status-success-text hover:underline"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
 
       {error && (
         <div className="p-3.5 rounded-xl bg-status-danger-subtle border border-subtle text-xs text-status-danger-text font-medium flex items-center justify-between gap-2">
@@ -366,7 +349,7 @@ export default function CompaniesPage() {
         open={newCompanyModalOpen}
         onOpenChange={setNewCompanyModalOpen}
         onSuccess={(name) => {
-          setSuccess(`Company "${name}" registered with auto-provisioned Chart of Accounts!`);
+          toast.success(`Company "${name}" registered with auto-provisioned Chart of Accounts!`);
           loadCompanies();
           refreshCompanies();
         }}
@@ -378,7 +361,7 @@ export default function CompaniesPage() {
         onOpenChange={(open) => !open && setSelectedCompanyForEdit(null)}
         initialData={selectedCompanyForEdit}
         onSuccess={(name) => {
-          setSuccess(`Company "${name}" profile updated successfully.`);
+          toast.success(`Company "${name}" profile updated successfully.`);
           loadCompanies();
           refreshCompanies();
           setSelectedCompanyForEdit(null);
@@ -406,7 +389,7 @@ export default function CompaniesPage() {
         companyId={branchTargetCompanyId}
         onOpenChange={setBranchModalOpen}
         onSuccess={(name) => {
-          setSuccess(`Branch "${name}" added successfully.`);
+          toast.success(`Branch "${name}" added successfully.`);
           loadCompanies();
           refreshCompanies();
         }}

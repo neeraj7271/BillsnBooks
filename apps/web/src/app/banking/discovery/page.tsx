@@ -10,6 +10,7 @@ import {
   MoneyText,
   DateText,
   type ColumnDef,
+  toast,
 } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
@@ -38,7 +39,6 @@ export default function SalesDiscoveryCockpitPage() {
   const [scanning, setScanning] = useState<boolean>(false);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
 
   const { page, pageSize, setPage, setPageSize } = useTablePagination({
     storageKey: 'banking_discovery',
@@ -72,10 +72,9 @@ export default function SalesDiscoveryCockpitPage() {
   const handleScan = async () => {
     setScanning(true);
     setError(null);
-    setSuccess(null);
     try {
       const res = await apiClient.scanDiscoveryTickets();
-      setSuccess(`Scan complete: Discovered ${res.createdCount} unbilled deposit(s).`);
+      toast.success(`Scan complete: Discovered ${res.createdCount} unbilled deposit(s).`);
       await loadData();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Discovery scan failed';
@@ -183,12 +182,6 @@ export default function SalesDiscoveryCockpitPage() {
         </div>
       </div>
 
-      {success && (
-        <div className="p-3 rounded-xl bg-status-success-subtle border border-subtle text-xs text-status-success-text font-medium">
-          {success}
-        </div>
-      )}
-
       {error && (
         <div className="p-3 rounded-xl bg-status-danger-subtle border border-subtle text-xs text-status-danger-text font-medium">
           {error}
@@ -236,7 +229,7 @@ export default function SalesDiscoveryCockpitPage() {
         ledgers={ledgers}
         onOpenChange={setConvertModalOpen}
         onSuccess={(msg) => {
-          setSuccess(msg);
+          toast.success(msg);
           loadData();
         }}
       />

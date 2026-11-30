@@ -301,12 +301,17 @@ export function ShareDialog({
                 </a>
               )}
 
-              {channel === 'EMAIL' && (
-                <div className="text-[11px] text-secondary flex items-center gap-1.5">
-                  <Check className="h-3.5 w-3.5 text-status-success-text" />
-                  Report dispatched successfully to {shareResult.recipientEmail}
-                </div>
-              )}
+              {channel === 'EMAIL' &&
+                (shareResult.emailSent ? (
+                  <div className="text-[11px] text-secondary flex items-center gap-1.5">
+                    <Check className="h-3.5 w-3.5 text-status-success-text" />
+                    Report emailed to {recipientEmail}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-secondary">
+                    Email delivery isn&apos;t set up yet. Copy the link above and send it to {recipientEmail}.
+                  </div>
+                ))}
             </div>
           )}
         </div>
