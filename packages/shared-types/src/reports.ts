@@ -25,8 +25,14 @@ export interface CustomerSalesRow {
   cgstAmount: number;
   sgstAmount: number;
   igstAmount: number;
+  cessAmount?: number;
   totalTax: number;
   totalAmount: number;
+  /** Credit notes (sales returns/allowances) booked to the customer in the period. */
+  creditNoteAmount?: number;
+  /** totalAmount - creditNoteAmount */
+  netSales?: number;
+  /** Derived from the customer ledger (receipts settle oldest invoices first). */
   paidAmount: number;
   outstandingBalance: number;
 }
@@ -43,8 +49,11 @@ export interface CustomerSalesReport {
   totalCgst: number;
   totalSgst: number;
   totalIgst: number;
+  totalCess?: number;
   totalTax: number;
   totalSales: number;
+  totalCreditNotes?: number;
+  netSales?: number;
   totalOutstanding: number;
   rows: CustomerSalesRow[];
 }
@@ -216,6 +225,10 @@ export interface ExpensesRegisterReport {
   rows: ExpensesRegisterRow[];
 }
 
+/**
+ * Purchases grouped by purchase ledger (purchase vouchers carry no item lines,
+ * so itemId/itemName/itemCode are the ledger's id/name/code).
+ */
 export interface PurchasesItemRow {
   itemId: string;
   itemName: string;
@@ -227,6 +240,7 @@ export interface PurchasesItemRow {
   taxableAmount: number;
   totalTax: number;
   totalAmount: number;
+  voucherCount?: number;
 }
 
 export interface PurchasesItemReport {

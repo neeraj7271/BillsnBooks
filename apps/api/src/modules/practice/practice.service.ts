@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { UnitOfWorkService } from '../../infrastructure/persistence/unit-of-work/unit-of-work.service';
 import { FirmClientOrmEntity } from '../../infrastructure/persistence/entities/firm-client.orm-entity';
@@ -10,6 +11,7 @@ import { ComplianceTaskOrmEntity } from '../../infrastructure/persistence/entiti
 import { TaskCommentOrmEntity } from '../../infrastructure/persistence/entities/task-comment.orm-entity';
 import { ClientDocumentRequestOrmEntity } from '../../infrastructure/persistence/entities/client-document-request.orm-entity';
 import { CompanyOrmEntity } from '../../infrastructure/persistence/entities/company.orm-entity';
+import { DocumentVaultService } from './document-vault.service';
 import {
   FirmClientDto,
   CreateFirmClientDto,
@@ -27,7 +29,10 @@ import {
 
 @Injectable()
 export class PracticeService {
-  constructor(private readonly uow: UnitOfWorkService) {}
+  constructor(
+    private readonly uow: UnitOfWorkService,
+    private readonly vaultService: DocumentVaultService,
+  ) {}
 
   // ==========================================
   // CLIENT MANAGEMENT
@@ -94,6 +99,13 @@ export class PracticeService {
         throw new NotFoundException(`Company '${dto.companyId}' not found.`);
       }
 
+      const existingForCompany = await qr.manager.findOne(FirmClientOrmEntity, {
+        where: { companyId: dto.companyId, tenantId },
+      });
+      if (existingForCompany) {
+        throw new ConflictException(`Company '${company.legalName}' is already onboarded as a practice client.`);
+      }
+
       const client = qr.manager.create(FirmClientOrmEntity, {
         tenantId,
         companyId: dto.companyId,
@@ -108,6 +120,7 @@ export class PracticeService {
       });
 
       const saved = await qr.manager.save(FirmClientOrmEntity, client);
+      await this.vaultService.ensureDefaultFoldersInTx(qr.manager, tenantId, saved.id);
 
       // Auto-populate default statutory tasks for current month
       const currentYear = new Date().getFullYear();
@@ -463,6 +476,9 @@ export class PracticeService {
       docReq.status = DocumentRequestStatus.UPLOADED;
 
       const saved = await qr.manager.save(ClientDocumentRequestOrmEntity, docReq);
+      if (status === DocumentRequestStatus.ACCEPTED) {
+        await this.vaultService.autoPlaceAcceptedRequestFile(qr.manager, tenantId, saved);
+      }
 
       return {
         id: saved.id,
@@ -505,6 +521,9 @@ export class PracticeService {
       }
 
       const saved = await qr.manager.save(ClientDocumentRequestOrmEntity, docReq);
+      if (status === DocumentRequestStatus.ACCEPTED) {
+        await this.vaultService.autoPlaceAcceptedRequestFile(qr.manager, tenantId, saved);
+      }
 
       return {
         id: saved.id,

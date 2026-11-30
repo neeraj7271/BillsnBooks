@@ -1,4 +1,7 @@
 import { Controller, Get, Post, Put, Param, Body, Request } from '@nestjs/common';
+import { UserRole } from '@platform/shared-types';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { requireContext } from '../../common/http/request-context';
 import { CompanyService, CreateCompanyDto, UpdateCompanyDto, AddBranchDto } from './company.service';
 
 @Controller('v1/companies')
@@ -6,11 +9,7 @@ export class CompanyController {
   constructor(private readonly companyService: CompanyService) {}
 
   private getTenantId(req: any): string {
-    return (
-      req.user?.tenantId ||
-      req.headers['x-tenant-id'] ||
-      'a0000000-0000-4000-8000-000000000001'
-    );
+    return requireContext(req).tenantId;
   }
 
   @Get()
@@ -19,6 +18,7 @@ export class CompanyController {
     return await this.companyService.listCompanies(tenantId);
   }
 
+  @Roles(UserRole.SUPER_ADMIN, UserRole.FIRM_PARTNER)
   @Post()
   async createCompany(@Body() dto: CreateCompanyDto, @Request() req: any) {
     const tenantId = this.getTenantId(req);
@@ -31,6 +31,7 @@ export class CompanyController {
     return await this.companyService.getCompanyById(tenantId, id);
   }
 
+  @Roles(UserRole.SUPER_ADMIN, UserRole.FIRM_PARTNER)
   @Put(':id')
   async updateCompany(
     @Param('id') id: string,
@@ -47,6 +48,7 @@ export class CompanyController {
     return await this.companyService.listBranches(tenantId, companyId);
   }
 
+  @Roles(UserRole.SUPER_ADMIN, UserRole.FIRM_PARTNER)
   @Post(':id/branches')
   async addBranch(
     @Param('id') companyId: string,

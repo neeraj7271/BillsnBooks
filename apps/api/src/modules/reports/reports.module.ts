@@ -1,9 +1,12 @@
+import { BankingModule } from '../banking/banking.module';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ReportsController } from './reports.controller';
 import { ReportsService } from './reports.service';
 import { ReportExportService } from './report-export.service';
 import { ReportShareService } from './report-share.service';
+import { PdfRenderService } from './pdf-render.service';
+import { SettingValueOrmEntity } from '../../infrastructure/persistence/entities/setting-value.orm-entity';
 import { LedgerOrmEntity } from '../../infrastructure/persistence/entities/ledger.orm-entity';
 import { LedgerGroupOrmEntity } from '../../infrastructure/persistence/entities/ledger-group.orm-entity';
 import { VoucherOrmEntity } from '../../infrastructure/persistence/entities/voucher.orm-entity';
@@ -13,6 +16,7 @@ import { ReportShareOrmEntity } from '../../infrastructure/persistence/entities/
 
 @Module({
   imports: [
+    BankingModule,
     TypeOrmModule.forFeature([
       LedgerOrmEntity,
       LedgerGroupOrmEntity,
@@ -20,6 +24,7 @@ import { ReportShareOrmEntity } from '../../infrastructure/persistence/entities/
       JournalEntryOrmEntity,
       UserFavoriteReportOrmEntity,
       ReportShareOrmEntity,
+      SettingValueOrmEntity,
     ]),
   ],
   controllers: [ReportsController],
@@ -27,11 +32,13 @@ import { ReportShareOrmEntity } from '../../infrastructure/persistence/entities/
     ReportsService,
     ReportExportService,
     ReportShareService,
+    PdfRenderService,
   ],
   exports: [
     ReportsService,
     ReportExportService,
     ReportShareService,
+    PdfRenderService,
   ],
 })
 export class ReportsModule {}

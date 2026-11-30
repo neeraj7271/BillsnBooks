@@ -44,4 +44,19 @@ Thumbs.db
 postgres_data/
 redis_data/
 minio_data/
+/storage/
+apps/api/storage/
 
+# Test & TS build artifacts
+playwright-report/
+test-results/
+*.tsbuildinfo
+
+<<<<<<< HEAD
+tests/e2e/production/traces/
+tests/e2e/production/traces/
+tests/e2e/production/traces/
+=======
+docs/test-plan/TEST-ACCOUNT.local.md
+>>>>>>> 8d37e345a8a23d0dfee9055466e5d85509a348e7
+tests/e2e/production/traces/

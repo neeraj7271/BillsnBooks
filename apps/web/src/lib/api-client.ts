@@ -26,8 +26,56 @@ export function getActiveCompanyId(): string {
   return DEFAULT_COMPANY_ID;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const url = `${API_BASE_URL}${path}`;
+// De-duplicates concurrent refreshes: all 401s share one in-flight refresh call.
+let refreshPromise: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const refreshToken = localStorage.getItem('antigravity_refresh_token');
+  if (!refreshToken) return null;
+
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        });
+        if (!res.ok) return null;
+        const json = await res.json().catch(() => null);
+        const tokens = json?.data?.tokens ?? json?.tokens;
+        if (tokens?.accessToken) {
+          localStorage.setItem('antigravity_access_token', tokens.accessToken);
+          if (tokens.refreshToken) {
+            localStorage.setItem('antigravity_refresh_token', tokens.refreshToken);
+          }
+          return tokens.accessToken as string;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        // Cleared on next tick so concurrent callers reuse this result first.
+        setTimeout(() => {
+          refreshPromise = null;
+        }, 0);
+      }
+    })();
+  }
+  return refreshPromise;
+}
+
+function clearSessionAndRedirect() {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem('antigravity_access_token');
+  localStorage.removeItem('antigravity_refresh_token');
+  if (!window.location.pathname.startsWith('/auth')) {
+    window.location.href = '/auth/login';
+  }
+}
+
+function buildHeaders(options: RequestInit, accessTokenOverride?: string): Headers {
   const headers = new Headers(options.headers || {});
 
   const tenantId = getActiveTenantId();
@@ -35,27 +83,44 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('x-tenant-id', tenantId);
   }
 
-  const userId = getActiveUserId();
-  if (userId && !headers.has('x-user-id')) {
-    headers.set('x-user-id', userId);
-  }
-
   if (typeof window !== 'undefined') {
-    const token = localStorage.getItem('antigravity_access_token');
-    if (token && !headers.has('authorization')) {
+    const token = accessTokenOverride || localStorage.getItem('antigravity_access_token');
+    if (token) {
       headers.set('authorization', `Bearer ${token}`);
     }
   }
 
-  // Only set Content-Type to JSON if not uploading FormData
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  return headers;
+}
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  });
+async function fetchWithAuth(path: string, options: RequestInit = {}): Promise<Response> {
+  const url = `${API_BASE_URL}${path}`;
+  const isAuthEndpoint = path.startsWith('/v1/auth/');
+
+  let response = await fetch(url, { ...options, headers: buildHeaders(options) });
+
+  // Transparently refresh an expired access token once, then retry.
+  if (response.status === 401 && !isAuthEndpoint && typeof window !== 'undefined') {
+    const newToken = await refreshAccessToken();
+    if (newToken) {
+      response = await fetch(url, {
+        ...options,
+        headers: buildHeaders(options, newToken),
+      });
+    }
+    if (response.status === 401) {
+      clearSessionAndRedirect();
+    }
+  }
+
+  return response;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetchWithAuth(path, options);
 
   const json = await response.json().catch(() => null);
 
@@ -101,6 +166,14 @@ export const apiClient = {
     });
   },
 
+  async logout() {
+    try {
+      await request<any>('/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // Best-effort server-side revocation; local tokens are cleared by caller.
+    }
+  },
+
   // System Health
   async getHealth() {
     return request<{ status: string; database: string }>('/v1/health');
@@ -134,10 +207,11 @@ export const apiClient = {
     return request<any[]>(`/v1/companies/${companyId}/imports`);
   },
 
-  async uploadImportFile(companyId: string = getActiveCompanyId(), file: File, importType: string = 'SALES_REGISTER') {
+  async uploadImportFile(companyId: string = getActiveCompanyId(), file: File, importType: string = 'SALES_REGISTER', bankLedgerId?: string) {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('importType', importType);
+    if (bankLedgerId) formData.append('bankLedgerId', bankLedgerId);
 
     return request<{
       batch: any;
@@ -189,6 +263,25 @@ export const apiClient = {
     });
   },
 
+  async updateImportRow(
+    companyId: string = getActiveCompanyId(),
+    batchId: string,
+    rowId: string,
+    payload: Record<string, any>,
+  ) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/rows/${rowId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async excludeImportRows(companyId: string = getActiveCompanyId(), batchId: string, rowIds: string[]) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/rows/exclude`, {
+      method: 'POST',
+      body: JSON.stringify({ rowIds }),
+    });
+  },
+
   async approveBatch(companyId: string = getActiveCompanyId(), batchId: string) {
     return request<any>(`/v1/companies/${companyId}/imports/${batchId}/approve`, {
       method: 'POST',
@@ -216,19 +309,42 @@ export const apiClient = {
     });
   },
 
-  async autoFixImportGst(companyId: string = getActiveCompanyId(), batchId: string) {
-    return request<{
-      fixedCount: number;
-      batch: any;
-    }>(`/v1/companies/${companyId}/imports/${batchId}/auto-fix-gst`, {
+  async autoFixImportGst(companyId: string = getActiveCompanyId(), batchId: string, rowIds?: string[]) {
+    return request<{ fixedCount: number; batch: any }>(`/v1/companies/${companyId}/imports/${batchId}/auto-fix-gst`, {
       method: 'POST',
+      body: JSON.stringify(rowIds ? { rowIds } : {}),
     });
   },
 
+  async previewImportGstFix(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<{ changes: any[] }>(`/v1/companies/${companyId}/imports/${batchId}/auto-fix-gst/preview`);
+  },
+
+  /** The invoice / voucher a staged row will become; `patch` checks unsaved edits. Saves nothing. */
+  async previewImportRow(companyId: string = getActiveCompanyId(), batchId: string, rowId: string, patch: Record<string, any> = {}) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/rows/${rowId}/preview`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async getImportLedgerOptions(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<{ companyState: string | null; bankLedgerId: string | null; ledgers: any[]; parties: any[] }>(
+      `/v1/companies/${companyId}/imports/${batchId}/ledger-options`,
+    );
+  },
+
+  async revalidateImportBatch(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<any>(`/v1/companies/${companyId}/imports/${batchId}/revalidate`, { method: 'POST' });
+  },
+
+  async deleteImportBatch(companyId: string = getActiveCompanyId(), batchId: string) {
+    return request<{ deleted: boolean }>(`/v1/companies/${companyId}/imports/${batchId}`, { method: 'DELETE' });
+  },
+
   async downloadImportTemplate(type: string, companyId: string = getActiveCompanyId()) {
-    const url = `${API_BASE_URL}/v1/companies/${companyId}/imports/templates/${type}`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Failed to download template: ${res.statusText}`);
+    const res = await fetchWithAuth(`/v1/companies/${companyId}/imports/templates/${type}`);
+    if (!res.ok) throw new Error(`Failed to download template: ${res.status} ${res.statusText}`);
     const blob = await res.blob();
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -241,7 +357,7 @@ export const apiClient = {
   },
 
   async postBatchToLedger(companyId: string = getActiveCompanyId(), batchId: string) {
-    return request<{ batch: any; postedCount: number }>(`/v1/companies/${companyId}/imports/${batchId}/post`, {
+    return request<{ batch: any; postedCount: number; failedCount?: number; failures?: { rowId: string; rowIndex: number; error: string }[] }>(`/v1/companies/${companyId}/imports/${batchId}/post`, {
       method: 'POST',
     });
   },
@@ -498,6 +614,23 @@ export const apiClient = {
     return request<any>(`/v1/companies/${companyId}/vouchers/${voucherId}`);
   },
 
+  /** Edit a posted voucher: reverses it and posts the corrected one, moving linked records across. */
+  async amendVoucher(
+    companyId: string = getActiveCompanyId(),
+    voucherId: string,
+    data: {
+      branchId?: string;
+      voucherDate: string;
+      narration?: string;
+      entries: Array<{ ledgerId: string; entryType: 'DEBIT' | 'CREDIT'; amount: string; narration?: string }>;
+    },
+  ) {
+    return request<any>(`/v1/companies/${companyId}/vouchers/${voucherId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
   async reverseVoucher(companyId: string = getActiveCompanyId(), voucherId: string) {
     return request<any>(`/v1/companies/${companyId}/vouchers/${voucherId}/reverse`, {
       method: 'POST',
@@ -744,20 +877,6 @@ export const apiClient = {
     });
   },
 
-  async approveInvoice(companyId: string = getActiveCompanyId(), invoiceId: string, comments?: string) {
-    return request<any>(`/v1/companies/${companyId}/invoices/${invoiceId}/approve`, {
-      method: 'POST',
-      body: JSON.stringify({ comments }),
-    });
-  },
-
-  async rejectInvoice(companyId: string = getActiveCompanyId(), invoiceId: string, reason: string) {
-    return request<any>(`/v1/companies/${companyId}/invoices/${invoiceId}/reject`, {
-      method: 'POST',
-      body: JSON.stringify({ reason }),
-    });
-  },
-
   async convertToTaxInvoice(companyId: string = getActiveCompanyId(), invoiceId: string) {
     return request<any>(`/v1/companies/${companyId}/invoices/${invoiceId}/convert-to-tax-invoice`, {
       method: 'POST',
@@ -783,25 +902,6 @@ export const apiClient = {
     return request<any>(`/v1/companies/${companyId}/invoices/${invoiceId}/promise-to-pay`, {
       method: 'POST',
       body: JSON.stringify(data),
-    });
-  },
-
-  // Approvals Inbox
-  async listApprovals(companyId: string = getActiveCompanyId()) {
-    return request<any[]>(`/v1/companies/${companyId}/approvals`);
-  },
-
-  async approveRequest(companyId: string = getActiveCompanyId(), requestId: string, comments?: string) {
-    return request<any>(`/v1/companies/${companyId}/approvals/${requestId}/approve`, {
-      method: 'POST',
-      body: JSON.stringify({ comments }),
-    });
-  },
-
-  async rejectRequest(companyId: string = getActiveCompanyId(), requestId: string, reason: string) {
-    return request<any>(`/v1/companies/${companyId}/approvals/${requestId}/reject`, {
-      method: 'POST',
-      body: JSON.stringify({ reason }),
     });
   },
 
@@ -900,11 +1000,120 @@ export const apiClient = {
     });
   },
 
-  async uploadClientDocument(id: string, payload: { fileName: string; fileSizeBytes: number; fileUrl: string }) {
+  async uploadClientDocument(id: string, file: File) {
+    const formData = new FormData();
+    formData.append('file', file);
     return request<any>(`/v1/practice/documents/${id}/upload`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: formData,
     });
+  },
+
+  async fetchProtectedBlob(path: string): Promise<{ blob: Blob; contentType: string; sha256?: string }> {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
+    const tenantId = getActiveTenantId();
+    const res = await fetch(`${API_BASE_URL}${path}`, {
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(tenantId ? { 'x-tenant-id': tenantId } : {}),
+      },
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      throw new Error(errJson?.message || `Download failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    return {
+      blob,
+      contentType: res.headers.get('content-type') || 'application/octet-stream',
+      sha256: res.headers.get('x-content-sha256') || undefined,
+    };
+  },
+
+  async getClientVault(clientId: string, params?: { folderId?: string; q?: string }) {
+    const sp = new URLSearchParams();
+    if (params?.folderId) sp.set('folderId', params.folderId);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return request<any>(`/v1/practice/vault/clients/${clientId}${qs}`);
+  },
+
+  async listAllVaultFiles(params?: { clientId?: string; folderName?: string; q?: string }) {
+    const sp = new URLSearchParams();
+    if (params?.clientId) sp.set('clientId', params.clientId);
+    if (params?.folderName) sp.set('folderName', params.folderName);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return request<any[]>(`/v1/practice/vault/files${qs}`);
+  },
+
+  async createVaultFolder(clientId: string, name: string, parentId?: string) {
+    return request<any>(`/v1/practice/vault/clients/${clientId}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ name, parentId }),
+    });
+  },
+
+  async renameVaultFolder(folderId: string, name: string) {
+    return request<any>(`/v1/practice/vault/folders/${folderId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  async uploadToVault(
+    clientId: string,
+    file: File,
+    opts?: { folderId?: string; replaceFileGroupId?: string },
+  ) {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (opts?.folderId) formData.append('folderId', opts.folderId);
+    if (opts?.replaceFileGroupId) formData.append('replaceFileGroupId', opts.replaceFileGroupId);
+    return request<any>(`/v1/practice/vault/clients/${clientId}/upload`, {
+      method: 'POST',
+      body: formData,
+    });
+  },
+
+  async listVaultFileVersions(fileId: string) {
+    return request<any[]>(`/v1/practice/documents/files/${fileId}/versions`);
+  },
+
+  async restoreVaultFileVersion(fileId: string) {
+    return request<any>(`/v1/practice/documents/files/${fileId}/restore`, {
+      method: 'POST',
+    });
+  },
+
+  async updateVaultFile(fileId: string, updates: { fileName?: string; folderId?: string | null }) {
+    return request<any>(`/v1/practice/documents/files/${fileId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    });
+  },
+
+  async getVaultFileAudit(fileId: string) {
+    return request<any[]>(`/v1/practice/documents/files/${fileId}/audit`);
+  },
+
+  async deleteVaultFile(fileId: string) {
+    return request<any>(`/v1/practice/documents/files/${fileId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async uploadBrandingAsset(companyId: string, key: string, file: File) {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('key', key);
+    return request<{ key: string; storageKey: string; url: string }>(
+      `/v1/companies/${companyId}/settings/branding/upload`,
+      {
+        method: 'POST',
+        body: formData,
+      },
+    );
   },
 
   async reviewClientDocument(id: string, status: 'ACCEPTED' | 'REJECTED', rejectionReason?: string) {
@@ -917,6 +1126,576 @@ export const apiClient = {
   async getPracticeCalendar(month?: string) {
     const q = month ? `?month=${month}` : '';
     return request<any>(`/v1/practice/calendar${q}`);
+  },
+
+  async getPracticeDashboard() {
+    return request<any>('/v1/practice/dashboard');
+  },
+
+  async getPracticeWorkload() {
+    return request<any>('/v1/practice/workload');
+  },
+
+  async listWorkflowTemplates() {
+    return request<any[]>('/v1/practice/workflow-templates');
+  },
+
+  async listPracticeJobs(params?: { clientId?: string; stage?: string; assignedToUserId?: string }) {
+    const sp = new URLSearchParams();
+    if (params?.clientId) sp.set('clientId', params.clientId);
+    if (params?.stage) sp.set('stage', params.stage);
+    if (params?.assignedToUserId) sp.set('assignedToUserId', params.assignedToUserId);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return request<any[]>(`/v1/practice/jobs${qs}`);
+  },
+
+  async createPracticeJob(payload: any) {
+    return request<any>('/v1/practice/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getPracticeJob(jobId: string) {
+    return request<any>(`/v1/practice/jobs/${jobId}`);
+  },
+
+  async movePracticeJobStage(jobId: string, stage: string, filingAckNumber?: string) {
+    return request<any>(`/v1/practice/jobs/${jobId}/stage`, {
+      method: 'PATCH',
+      body: JSON.stringify({ stage, filingAckNumber }),
+    });
+  },
+
+  async assignPracticeJob(jobId: string, assignedToUserId: string | null) {
+    return request<any>(`/v1/practice/jobs/${jobId}/assign`, {
+      method: 'PATCH',
+      body: JSON.stringify({ assignedToUserId }),
+    });
+  },
+
+  async toggleJobChecklist(jobId: string, itemId: string) {
+    return request<any>(`/v1/practice/jobs/${jobId}/checklist/${itemId}`, {
+      method: 'PATCH',
+    });
+  },
+
+  async addJobComment(jobId: string, comment: string) {
+    return request<any>(`/v1/practice/jobs/${jobId}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ comment }),
+    });
+  },
+
+  async getClient360(clientId: string) {
+    return request<any>(`/v1/practice/clients/${clientId}/360`);
+  },
+
+  async addClientContact(clientId: string, payload: any) {
+    return request<any>(`/v1/practice/clients/${clientId}/contacts`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteClientContact(contactId: string) {
+    return request<any>(`/v1/practice/contacts/${contactId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Practice Platform v2: Service Master, Workflows, Client-Work Mapping, Credentials, Custom Fields
+  async listPracticeServices(includeInactive = false) {
+    const q = includeInactive ? '?includeInactive=true' : '';
+    return request<any[]>(`/v1/practice/services${q}`);
+  },
+
+  async getPracticeServiceCategories() {
+    return request<string[]>('/v1/practice/services/categories');
+  },
+
+  async createPracticeService(payload: any) {
+    return request<any>('/v1/practice/services', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updatePracticeService(id: string, payload: any) {
+    return request<any>(`/v1/practice/services/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async clonePracticeService(id: string) {
+    return request<any>(`/v1/practice/services/${id}/clone`, {
+      method: 'POST',
+    });
+  },
+
+  async deletePracticeService(id: string) {
+    return request<any>(`/v1/practice/services/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async createWorkflowTemplate(payload: any) {
+    return request<any>('/v1/practice/workflow-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateWorkflowTemplate(id: string, payload: any) {
+    return request<any>(`/v1/practice/workflow-templates/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteWorkflowTemplate(id: string) {
+    return request<any>(`/v1/practice/workflow-templates/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async listClientServices(clientId: string) {
+    return request<any[]>(`/v1/practice/clients/${clientId}/services`);
+  },
+
+  async subscribeClientServices(clientId: string, items: any[]) {
+    return request<any[]>(`/v1/practice/clients/${clientId}/services`, {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+  },
+
+  async updateClientService(id: string, payload: any) {
+    return request<any>(`/v1/practice/client-services/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async removeClientService(id: string) {
+    return request<any>(`/v1/practice/client-services/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async spawnDuePracticeJobs(period?: string) {
+    return request<any>('/v1/practice/jobs/spawn-due', {
+      method: 'POST',
+      body: JSON.stringify(period ? { period } : {}),
+    });
+  },
+
+  async updateJobCustomData(jobId: string, payload: { customFields?: Record<string, any>; labels?: string[] }) {
+    return request<any>(`/v1/practice/jobs/${jobId}/custom`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updatePracticeClient(clientId: string, payload: any) {
+    return request<any>(`/v1/practice/clients/${clientId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listClientCredentials(clientId: string) {
+    return request<any[]>(`/v1/practice/clients/${clientId}/credentials`);
+  },
+
+  async upsertClientCredential(clientId: string, payload: any) {
+    return request<any>(`/v1/practice/clients/${clientId}/credentials`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async revealClientCredential(credId: string) {
+    return request<any>(`/v1/practice/credentials/${credId}/reveal`, {
+      method: 'POST',
+    });
+  },
+
+  async deleteClientCredential(credId: string) {
+    return request<any>(`/v1/practice/credentials/${credId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async getClientCredentialAudit(clientId: string) {
+    return request<any[]>(`/v1/practice/clients/${clientId}/credentials/audit`);
+  },
+
+  async listCustomFields(entityType?: 'CLIENT' | 'JOB') {
+    const q = entityType ? `?entityType=${entityType}` : '';
+    return request<any[]>(`/v1/practice/custom-fields${q}`);
+  },
+
+  async createCustomField(payload: any) {
+    return request<any>('/v1/practice/custom-fields', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteCustomField(id: string) {
+    return request<any>(`/v1/practice/custom-fields/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async listPracticeLabels(entityType?: 'CLIENT' | 'JOB' | 'ALL') {
+    const q = entityType ? `?entityType=${entityType}` : '';
+    return request<any[]>(`/v1/practice/labels${q}`);
+  },
+
+  async createPracticeLabel(payload: any) {
+    return request<any>('/v1/practice/labels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deletePracticeLabel(id: string) {
+    return request<any>(`/v1/practice/labels/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Practice Platform v2 Phase 2: Proposals, Engagements, e-Sign, Time & Billing, Capacity, Notices, Reminders, Mode, Dashboard
+  async listProposals() {
+    return request<any[]>('/v1/practice/proposals');
+  },
+
+  async getProposal(id: string) {
+    return request<any>(`/v1/practice/proposals/${id}`);
+  },
+
+  async getProposalPdfBlob(id: string): Promise<Blob> {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
+    const res = await fetch(`${API_BASE_URL}/v1/practice/proposals/${id}/pdf`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error('Failed to generate proposal PDF');
+    return await res.blob();
+  },
+
+  async createProposal(payload: any) {
+    return request<any>('/v1/practice/proposals', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateProposalStatus(id: string, status: string) {
+    return request<any>(`/v1/practice/proposals/${id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+  },
+
+  async listEngagementTemplates() {
+    return request<any[]>('/v1/practice/engagement-templates');
+  },
+
+  async upsertEngagementTemplate(payload: any) {
+    return request<any>('/v1/practice/engagement-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listEngagements(clientId?: string) {
+    const q = clientId ? `?clientId=${clientId}` : '';
+    return request<any[]>(`/v1/practice/engagements${q}`);
+  },
+
+  async getEngagement(id: string) {
+    return request<any>(`/v1/practice/engagements/${id}`);
+  },
+
+  async convertProposalToEngagement(proposalId: string, templateId?: string) {
+    return request<any>(`/v1/practice/proposals/${proposalId}/convert-engagement`, {
+      method: 'POST',
+      body: JSON.stringify({ templateId }),
+    });
+  },
+
+  async clientSignEngagement(engagementId: string, payload: any) {
+    return request<any>(`/v1/practice/engagements/${engagementId}/client-sign`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async firmCountersignEngagement(engagementId: string) {
+    return request<any>(`/v1/practice/engagements/${engagementId}/firm-countersign`, {
+      method: 'POST',
+    });
+  },
+
+  async listTimeEntries(filters?: { jobId?: string; clientId?: string; userId?: string; unbilledOnly?: boolean }) {
+    const q = new URLSearchParams();
+    if (filters?.jobId) q.set('jobId', filters.jobId);
+    if (filters?.clientId) q.set('clientId', filters.clientId);
+    if (filters?.userId) q.set('userId', filters.userId);
+    if (filters?.unbilledOnly) q.set('unbilledOnly', 'true');
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return request<any[]>(`/v1/practice/time-entries${qs}`);
+  },
+
+  async logTimeEntry(payload: any) {
+    return request<any>('/v1/practice/time-entries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async approveTimesheet(entryIds: string[], approvalStatus: 'SUBMITTED' | 'APPROVED') {
+    return request<any>('/v1/practice/time-entries/approve', {
+      method: 'POST',
+      body: JSON.stringify({ entryIds, approvalStatus }),
+    });
+  },
+
+  async getUnbilledWip() {
+    return request<any[]>('/v1/practice/billing/wip');
+  },
+
+  async listPracticeBills(clientId?: string) {
+    const q = clientId ? `?clientId=${clientId}` : '';
+    return request<any[]>(`/v1/practice/bills${q}`);
+  },
+
+  async createPracticeBillFromWip(payload: any) {
+    return request<any>('/v1/practice/bills/from-wip', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async convertBillToGstInvoice(billId: string, companyId: string = getActiveCompanyId()) {
+    return request<any>(`/v1/practice/bills/${billId}/convert-invoice`, {
+      method: 'POST',
+      body: JSON.stringify({ companyId }),
+    });
+  },
+
+  async markPracticeBillPaid(billId: string) {
+    return request<any>(`/v1/practice/bills/${billId}/mark-paid`, {
+      method: 'POST',
+    });
+  },
+
+  async getProfitabilityReport() {
+    return request<any>('/v1/practice/profitability');
+  },
+
+  async getCapacityHeatmap() {
+    return request<any>('/v1/practice/capacity');
+  },
+
+  async reassignCapacityJob(jobId: string, assignedToUserId: string | null) {
+    return request<any>('/v1/practice/capacity/reassign', {
+      method: 'POST',
+      body: JSON.stringify({ jobId, assignedToUserId }),
+    });
+  },
+
+  async listPracticeNotices(filters?: { authority?: string; status?: string; clientId?: string }) {
+    const q = new URLSearchParams();
+    if (filters?.authority) q.set('authority', filters.authority);
+    if (filters?.status) q.set('status', filters.status);
+    if (filters?.clientId) q.set('clientId', filters.clientId);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return request<any[]>(`/v1/practice/notices${qs}`);
+  },
+
+  async createPracticeNotice(payload: any) {
+    return request<any>('/v1/practice/notices', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updatePracticeNotice(id: string, payload: any) {
+    return request<any>(`/v1/practice/notices/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listReminderTemplates() {
+    return request<any[]>('/v1/practice/reminder-templates');
+  },
+
+  async upsertReminderTemplate(payload: any) {
+    return request<any>('/v1/practice/reminder-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listNotificationRules() {
+    return request<any[]>('/v1/practice/notification-rules');
+  },
+
+  async upsertNotificationRule(payload: any) {
+    return request<any>('/v1/practice/notification-rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async runNotificationRules() {
+    return request<any>('/v1/practice/notification-rules/run', {
+      method: 'POST',
+    });
+  },
+
+  async getWorkspaceMode() {
+    return request<{ practiceMode: 'FIRM' | 'BUSINESS' }>('/v1/practice/workspace-mode');
+  },
+
+  async setWorkspaceMode(practiceMode: 'FIRM' | 'BUSINESS') {
+    return request<{ practiceMode: 'FIRM' | 'BUSINESS' }>('/v1/practice/workspace-mode', {
+      method: 'PATCH',
+      body: JSON.stringify({ practiceMode }),
+    });
+  },
+
+  async getCommandCenterDashboard() {
+    return request<any>('/v1/practice/command-center');
+  },
+
+  // Team Management & Review/Sign-off Engine
+  async getInviteInfo(token: string) {
+    return request<any>(`/v1/auth/invite-info?token=${encodeURIComponent(token)}`);
+  },
+
+  async acceptInvite(payload: { token: string; firstName: string; lastName: string; password: string }) {
+    return request<any>('/v1/auth/accept-invite', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getTeam() {
+    return request<any>('/v1/team');
+  },
+
+  async createTeamInvite(payload: any) {
+    return request<any>('/v1/team/invitations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async resendTeamInvite(id: string) {
+    return request<any>(`/v1/team/invitations/${id}/resend`, { method: 'POST' });
+  },
+
+  async revokeTeamInvite(id: string) {
+    return request<any>(`/v1/team/invitations/${id}/revoke`, { method: 'POST' });
+  },
+
+  async updateTeamMember(userId: string, payload: any) {
+    return request<any>(`/v1/team/members/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listPermissionRoles() {
+    return request<any[]>('/v1/team/permission-roles');
+  },
+
+  async createPermissionRole(payload: any) {
+    return request<any>('/v1/team/permission-roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listJobRoles() {
+    return request<any[]>('/v1/team/job-roles');
+  },
+
+  async createJobRole(payload: any) {
+    return request<any>('/v1/team/job-roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getClientTeam(clientId: string) {
+    return request<any>(`/v1/team/clients/${clientId}`);
+  },
+
+  async addClientTeamMember(clientId: string, payload: any) {
+    return request<any>(`/v1/team/clients/${clientId}/members`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async assignClientJobRole(clientId: string, payload: any) {
+    return request<any>(`/v1/team/clients/${clientId}/job-roles`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async removeClientTeamMember(clientId: string, userId: string) {
+    return request<any>(`/v1/team/clients/${clientId}/members/${userId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async getReviewSettings() {
+    return request<any>('/v1/practice/review-settings');
+  },
+
+  async setReviewMode(reviewMode: 'OFF' | 'SELF_SIGNOFF' | 'ENFORCED') {
+    return request<any>('/v1/practice/review-settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ reviewMode }),
+    });
+  },
+
+  async getReviewInbox() {
+    return request<any[]>('/v1/practice/reviews/inbox');
+  },
+
+  async getJobReviewHistory(jobId: string) {
+    return request<any[]>(`/v1/practice/jobs/${jobId}/reviews`);
+  },
+
+  async submitJobForReview(jobId: string, notes?: string) {
+    return request<any>(`/v1/practice/jobs/${jobId}/submit-review`, {
+      method: 'POST',
+      body: JSON.stringify({ notes }),
+    });
+  },
+
+  async approveJobReview(jobId: string, payload?: { notes?: string; isFinalSignoff?: boolean }) {
+    return request<any>(`/v1/practice/jobs/${jobId}/approve-review`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async returnJobForRework(jobId: string, notes: string) {
+    return request<any>(`/v1/practice/jobs/${jobId}/return-review`, {
+      method: 'POST',
+      body: JSON.stringify({ notes }),
+    });
   },
 
   // Collections & Ageing (Phase 6)
@@ -1193,10 +1972,12 @@ export const apiClient = {
     companyId: string = getActiveCompanyId(),
     fromDate?: string,
     toDate?: string,
+    view: 'summary' | 'advances' | 'receipts' | 'non-purchase' = 'summary',
   ) {
     const q = new URLSearchParams();
     if (fromDate) q.append('fromDate', fromDate);
     if (toDate) q.append('toDate', toDate);
+    if (view !== 'summary') q.append('view', view);
     const qs = q.toString() ? `?${q.toString()}` : '';
     return request<any>(`/v1/companies/${companyId}/reports/payables/summary${qs}`);
   },
@@ -1216,8 +1997,13 @@ export const apiClient = {
   async getLedgerHygiene(
     companyId: string = getActiveCompanyId(),
     hygieneType: string = 'squared-off',
+    fromDate?: string,
+    toDate?: string,
   ) {
-    return request<any>(`/v1/companies/${companyId}/reports/ledger-hygiene?hygieneType=${hygieneType}`);
+    const q = new URLSearchParams({ hygieneType });
+    if (fromDate) q.append('fromDate', fromDate);
+    if (toDate) q.append('toDate', toDate);
+    return request<any>(`/v1/companies/${companyId}/reports/ledger-hygiene?${q.toString()}`);
   },
 
   async downloadReportExport(
@@ -1348,6 +2134,19 @@ export const apiClient = {
     return request<any>(`/v1/companies/${companyId}/notifications/trigger-scan`, {
       method: 'POST',
       body: JSON.stringify({ simulatedDate }),
+    });
+  },
+
+  // --- Developer Operations ---
+  async replayJourneys() {
+    return request<any>('/v1/dev/replay-journeys', {
+      method: 'POST',
+    });
+  },
+
+  async clearTenant() {
+    return request<any>('/v1/dev/clear-tenant', {
+      method: 'POST',
     });
   },
 };

@@ -1,3 +1,4 @@
+import './common/config/load-env';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
@@ -5,29 +6,72 @@ import * as cookieParser from 'cookie-parser';
 import { json, urlencoded } from 'express';
 import { AppModule } from './app.module';
 import { GlobalExceptionFilter } from './common/filters/domain-exception.filter';
+import { assertSecretsConfigured } from './common/config/secrets';
 
 async function bootstrap() {
   const logger = new Logger('ApiBootstrap');
+
+  // Fail fast if security-critical secrets are missing or weak.
+  assertSecretsConfigured();
+
   const app = await NestFactory.create(AppModule);
 
+  const isProduction = process.env.NODE_ENV === 'production';
+  const allowedOrigins = (process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  app.enableCors({
+    origin: (origin, callback) => {
+      // Non-browser clients (curl, server-to-server) send no Origin header.
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      if (allowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      // Localhost is permitted only outside production, for local development.
+      if (!isProduction && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
+    credentials: true,
+  });
+
   // Support high-resolution company logos, signatures, and document payloads (up to 25MB)
+  // Registered after enableCors so malformed JSON (400) / payload too large (413) still include CORS headers.
   app.use(json({ limit: '25mb' }));
   app.use(urlencoded({ extended: true, limit: '25mb' }));
+
+  // Request logger for QA audit trail
+  const fs = await import('fs');
+  const path = await import('path');
+  const logDir = fs.existsSync(path.resolve(process.cwd(), 'docs'))
+    ? path.resolve(process.cwd(), 'docs/production-test')
+    : path.resolve(process.cwd(), '../../docs/production-test');
+  if (!fs.existsSync(logDir)) {
+    fs.mkdirSync(logDir, { recursive: true });
+  }
+  const logFile = path.join(logDir, 'api-requests.log');
+
+  app.use((req: any, res: any, next: any) => {
+    const start = Date.now();
+    res.on('finish', () => {
+      const duration = Date.now() - start;
+      const logLine = `[${new Date().toISOString()}] ${req.method} ${req.originalUrl || req.url} ${res.statusCode} ${duration}ms\n`;
+      fs.appendFile(logFile, logLine, () => {});
+    });
+    next();
+  });
 
   const cookieMiddleware = typeof cookieParser === 'function' ? cookieParser : (cookieParser as any).default;
   if (typeof cookieMiddleware === 'function') {
     app.use(cookieMiddleware());
   }
-  app.enableCors({
-    origin: (origin, callback) => {
-      if (!origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-        callback(null, true);
-      } else {
-        callback(null, process.env.CORS_ORIGIN ? origin === process.env.CORS_ORIGIN : false);
-      }
-    },
-    credentials: true,
-  });
 
   app.useGlobalPipes(
     new ValidationPipe({

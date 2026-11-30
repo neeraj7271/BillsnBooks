@@ -1,6 +1,7 @@
 import {
   Controller,
   Post,
+  Put,
   Get,
   Param,
   Body,
@@ -9,23 +10,15 @@ import {
   Request,
 } from '@nestjs/common';
 import { VoucherService } from './voucher.service';
-import { CreateVoucherDto } from './dto/create-voucher.dto';
+import { requireContext } from '../../common/http/request-context';
+import { CreateVoucherDto, AmendVoucherDto } from './dto/create-voucher.dto';
 
 @Controller('v1/companies/:companyId/vouchers')
 export class VoucherController {
   constructor(private readonly voucherService: VoucherService) {}
 
   private getContext(req: any) {
-    const tenantId =
-      req.user?.tenantId ||
-      req.headers['x-tenant-id'] ||
-      'a0000000-0000-4000-8000-000000000001';
-    const userId =
-      req.user?.id ||
-      req.headers['x-user-id'] ||
-      'b0000000-0000-4000-8000-000000000001';
-
-    return { tenantId, userId };
+    return requireContext(req);
   }
 
   @Get()
@@ -90,6 +83,31 @@ export class VoucherController {
           narration: e.narration,
           lineIndex: e.lineIndex,
         })),
+      },
+    };
+  }
+
+  @Put(':voucherId')
+  async amendVoucher(
+    @Param('companyId') companyId: string,
+    @Param('voucherId') voucherId: string,
+    @Body() dto: AmendVoucherDto,
+    @Request() req: any,
+  ) {
+    const { tenantId, userId } = this.getContext(req);
+    const result = await this.voucherService.amendVoucher(tenantId, companyId, userId, voucherId, dto);
+    return {
+      success: true,
+      data: {
+        id: result.voucher.id,
+        voucherType: result.voucher.voucherType,
+        voucherNumber: result.voucher.voucherNumber,
+        status: result.voucher.status,
+        amendedFromId: voucherId,
+        replacedVoucherNumber: result.original.voucherNumber,
+        reversalVoucherId: result.reversal.id,
+        reversalVoucherNumber: result.reversal.voucherNumber,
+        impact: result.impact,
       },
     };
   }

@@ -9,7 +9,7 @@ import * as crypto from 'crypto';
 import { UnitOfWorkService } from '../../infrastructure/persistence/unit-of-work/unit-of-work.service';
 import { Voucher, JournalEntry, Money } from '@platform/accounting-core';
 import { VoucherType, VoucherStatus, OutboxStatus } from '@platform/shared-types';
-import { CreateVoucherDto } from './dto/create-voucher.dto';
+import { CreateVoucherDto, AmendVoucherDto } from './dto/create-voucher.dto';
 import { VoucherOrmEntity } from '../../infrastructure/persistence/entities/voucher.orm-entity';
 import { JournalEntryOrmEntity } from '../../infrastructure/persistence/entities/journal-entry.orm-entity';
 import { VoucherSequenceOrmEntity } from '../../infrastructure/persistence/entities/voucher-sequence.orm-entity';
@@ -158,7 +158,33 @@ export class VoucherService {
         throw new NotFoundException(`Voucher ${voucherId} not found`);
       }
 
+      // A voucher owned by an invoice / gateway settlement must be undone from that document,
+      // otherwise the document would keep claiming a posting that no longer stands.
+      const links = await this.loadLinks(qr, tenantId, [voucherId]);
+      const guard = this.editability(existingOrm, links.invoices.get(voucherId), links.settlements.get(voucherId));
+      if (existingOrm.status === VoucherStatus.POSTED && !existingOrm.reversalOfId && !guard.canEdit) {
+        throw new BadRequestException(guard.lockedReason);
+      }
+
       const originalDomain = VoucherMapper.toDomain(existingOrm);
+
+      // Period-lock pre-check: the reversal is dated today, so refuse early with
+      // a clear error if today falls in a locked accounting period (the DB
+      // trigger would otherwise reject the insert with a raw error).
+      const reversalDateIso = new Date().toISOString().split('T')[0];
+      const lockedPeriod = await qr.manager
+        .createQueryBuilder(AccountingPeriodOrmEntity, 'period')
+        .where('period.tenant_id = :tenantId', { tenantId })
+        .andWhere('period.company_id = :companyId', { companyId })
+        .andWhere('period.is_locked = true')
+        .andWhere(':vDate BETWEEN period.start_date AND period.end_date', { vDate: reversalDateIso })
+        .getOne();
+      if (lockedPeriod) {
+        throw new BadRequestException(
+          `Cannot reverse voucher on ${reversalDateIso}: accounting period "${lockedPeriod.periodName}" is locked.`,
+        );
+      }
+
       const reversalId = crypto.randomUUID();
 
       const reversalNumber = await this.allocateSequenceNumber(
@@ -183,6 +209,18 @@ export class VoucherService {
       await qr.manager.save(VoucherOrmEntity, reversalOrm);
       await qr.manager.save(JournalEntryOrmEntity, reversalOrm.entries);
 
+      // A reversed voucher can no longer back a bank match: release the statement lines.
+      const released = await qr.query(
+        `DELETE FROM bank_reconciliation_items WHERE voucher_id = $1 AND tenant_id = $2 RETURNING transaction_id AS "transactionId"`,
+        [voucherId, tenantId],
+      );
+      if (released.length) {
+        await qr.query(`UPDATE bank_transactions SET match_status = 'UNMATCHED' WHERE id = ANY($1::uuid[]) AND tenant_id = $2`, [
+          released.map((r: any) => r.transactionId),
+          tenantId,
+        ]);
+      }
+
       // Outbox and Audit
       const outbox = new OutboxOrmEntity();
       outbox.tenantId = tenantId;
@@ -199,6 +237,273 @@ export class VoucherService {
     });
   }
 
+  /**
+   * Edit a posted voucher. The ledger is append-only, so this reverses the
+   * original (dated on the original's date, so every period nets correctly) and
+   * posts the corrected voucher, then moves every record that pointed at the
+   * old voucher onto the new one — all in one transaction.
+   */
+  async amendVoucher(
+    tenantId: string,
+    companyId: string,
+    userId: string,
+    voucherId: string,
+    dto: AmendVoucherDto,
+  ): Promise<{
+    voucher: Voucher;
+    reversal: Voucher;
+    original: { id: string; voucherNumber: string };
+    impact: {
+      reportsRecomputed: true;
+      importRowsRelinked: number;
+      discoveryTicketsRelinked: number;
+      bankMatchesKept: number;
+      bankMatchesReleased: number;
+      tallyPostingsToResync: number;
+    };
+  }> {
+    return this.uow.executeInTransaction(async (qr: QueryRunner) => {
+      // Serialise concurrent edits of the same voucher.
+      await qr.query(`SELECT id FROM vouchers WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, [voucherId, tenantId]);
+
+      const originalOrm = await qr.manager.findOne(VoucherOrmEntity, {
+        where: { id: voucherId, tenantId, companyId },
+        relations: ['entries'],
+      });
+      if (!originalOrm) throw new NotFoundException(`Voucher ${voucherId} not found`);
+
+      const links = await this.loadLinks(qr, tenantId, [voucherId]);
+      const state = this.editability(originalOrm, links.invoices.get(voucherId), links.settlements.get(voucherId));
+      if (!state.canEdit) throw new BadRequestException(state.lockedReason);
+
+      if (!dto.entries || dto.entries.length < 2) {
+        throw new BadRequestException('A voucher needs at least two lines.');
+      }
+
+      // Both the old and the new date must be open periods.
+      const originalDate = String(originalOrm.voucherDate).slice(0, 10);
+      for (const d of new Set([originalDate, dto.voucherDate])) {
+        const locked = await qr.manager
+          .createQueryBuilder(AccountingPeriodOrmEntity, 'period')
+          .where('period.tenant_id = :tenantId', { tenantId })
+          .andWhere('period.company_id = :companyId', { companyId })
+          .andWhere('period.is_locked = true')
+          .andWhere(':vDate BETWEEN period.start_date AND period.end_date', { vDate: d })
+          .getOne();
+        if (locked) {
+          throw new BadRequestException(
+            `Cannot amend: ${d} falls in locked accounting period "${locked.periodName}".`,
+          );
+        }
+      }
+
+      // Financial year for the (possibly changed) date.
+      const [fy] = await qr.query(
+        `SELECT id FROM financial_years WHERE tenant_id = $1 AND company_id = $2 AND $3::date BETWEEN start_date AND end_date LIMIT 1`,
+        [tenantId, companyId, dto.voucherDate],
+      );
+      if (!fy) throw new BadRequestException(`No financial year covers ${dto.voucherDate}.`);
+
+      // Branch must belong to this company.
+      const branchId = dto.branchId || originalOrm.branchId;
+      const [branch] = await qr.query(`SELECT id FROM branches WHERE id = $1 AND tenant_id = $2 AND company_id = $3`, [
+        branchId,
+        tenantId,
+        companyId,
+      ]);
+      if (!branch) throw new BadRequestException('Selected branch does not belong to this company.');
+
+      // Every ledger must be an active ledger of this company.
+      const ledgerIds = [...new Set(dto.entries.map((e) => e.ledgerId))];
+      const okLedgers = await qr.query(
+        `SELECT id FROM ledgers WHERE tenant_id = $1 AND company_id = $2 AND is_active = true AND id = ANY($3::uuid[])`,
+        [tenantId, companyId, ledgerIds],
+      );
+      if (okLedgers.length !== ledgerIds.length) {
+        throw new BadRequestException('One or more selected ledgers are missing or inactive.');
+      }
+
+      // ---- 1. Reverse the original (dated on the original voucher's date).
+      const originalDomain = VoucherMapper.toDomain(originalOrm);
+      const reversalId = crypto.randomUUID();
+      const reversalNumber = await this.allocateSequenceNumber(
+        qr,
+        tenantId,
+        companyId,
+        originalDomain.voucherType,
+        'REVERSAL',
+        originalDomain.financialYearId,
+      );
+      const reversalDomain = originalDomain.createReversal(reversalId, reversalNumber);
+      reversalDomain.post();
+
+      originalOrm.status = VoucherStatus.REVERSED;
+      await qr.manager.save(VoucherOrmEntity, originalOrm);
+
+      const reversalOrm = VoucherMapper.toOrm(reversalDomain);
+      reversalOrm.voucherDate = originalDate;
+      reversalOrm.createdBy = userId;
+      await qr.manager.save(VoucherOrmEntity, reversalOrm);
+      await qr.manager.save(JournalEntryOrmEntity, reversalOrm.entries);
+
+      // ---- 2. Post the corrected voucher (same type).
+      const newId = crypto.randomUUID();
+      const newNumber = await this.allocateSequenceNumber(
+        qr,
+        tenantId,
+        companyId,
+        originalDomain.voucherType,
+        'DEFAULT',
+        fy.id,
+      );
+      const newDomain = new Voucher({
+        id: newId,
+        tenantId,
+        companyId,
+        branchId,
+        financialYearId: fy.id,
+        voucherType: originalDomain.voucherType,
+        voucherNumber: newNumber,
+        voucherDate: new Date(dto.voucherDate),
+        status: VoucherStatus.DRAFT,
+        narration: dto.narration,
+      });
+      let lineIndex = 1;
+      for (const entry of dto.entries) {
+        newDomain.addEntry(
+          new JournalEntry({
+            voucherId: newId,
+            ledgerId: entry.ledgerId,
+            entryType: entry.entryType,
+            amount: new Money(entry.amount),
+            narration: entry.narration,
+            lineIndex: lineIndex++,
+          }),
+        );
+      }
+      newDomain.post();
+
+      const newOrm = VoucherMapper.toOrm(newDomain);
+      newOrm.createdBy = userId;
+      newOrm.amendedFromId = voucherId;
+      await qr.manager.save(VoucherOrmEntity, newOrm);
+      await qr.manager.save(JournalEntryOrmEntity, newOrm.entries);
+
+      // ---- 3. Move everything that referenced the old voucher onto the new one.
+      const importRows = await qr.query(
+        `UPDATE import_rows SET generated_voucher_id = $1 WHERE generated_voucher_id = $2 AND tenant_id = $3 RETURNING id`,
+        [newId, voucherId, tenantId],
+      );
+      const tickets = await qr.query(
+        `UPDATE sales_discovery_tickets SET generated_voucher_id = $1 WHERE generated_voucher_id = $2 AND tenant_id = $3 RETURNING id`,
+        [newId, voucherId, tenantId],
+      );
+
+      // Bank matches stay only if the money legs (bank/cash ledger lines) are unchanged.
+      const moneyKey = (rows: { ledgerId: string; entryType: string; amount: any }[], bankIds: Set<string>) =>
+        rows
+          .filter((r) => bankIds.has(r.ledgerId))
+          .map((r) => `${r.ledgerId}|${r.entryType}|${new Money(String(r.amount)).toFixed4()}`)
+          .sort()
+          .join(',');
+      const bankRows = await qr.query(
+        `SELECT id FROM ledgers WHERE tenant_id = $1 AND company_id = $2 AND is_bank_or_cash = true AND id = ANY($3::uuid[])`,
+        [tenantId, companyId, [...new Set([...originalOrm.entries.map((e) => e.ledgerId), ...ledgerIds])]],
+      );
+      const bankIds = new Set<string>(bankRows.map((r: any) => r.id));
+      const sameMoney =
+        moneyKey(originalOrm.entries.map((e) => ({ ledgerId: e.ledgerId, entryType: e.entryType, amount: e.amount })), bankIds) ===
+        moneyKey(dto.entries, bankIds);
+
+      let bankKept = 0;
+      let bankReleased = 0;
+      const matches = await qr.query(
+        `SELECT id, transaction_id AS "transactionId" FROM bank_reconciliation_items WHERE voucher_id = $1 AND tenant_id = $2`,
+        [voucherId, tenantId],
+      );
+      if (matches.length) {
+        if (sameMoney) {
+          await qr.query(`UPDATE bank_reconciliation_items SET voucher_id = $1 WHERE voucher_id = $2 AND tenant_id = $3`, [
+            newId,
+            voucherId,
+            tenantId,
+          ]);
+          bankKept = matches.length;
+        } else {
+          const txnIds = matches.map((m: any) => m.transactionId);
+          await qr.query(`DELETE FROM bank_reconciliation_items WHERE voucher_id = $1 AND tenant_id = $2`, [voucherId, tenantId]);
+          await qr.query(`UPDATE bank_transactions SET match_status = 'UNMATCHED' WHERE id = ANY($1::uuid[]) AND tenant_id = $2`, [
+            txnIds,
+            tenantId,
+          ]);
+          bankReleased = matches.length;
+        }
+      }
+
+      const [tally] = await qr.query(
+        `SELECT COUNT(*)::int AS n FROM tally_posting_logs WHERE voucher_id = $1 AND tenant_id = $2`,
+        [voucherId, tenantId],
+      );
+
+      // ---- 4. Outbox + audit.
+      const beforeSnapshot = {
+        voucherNumber: originalOrm.voucherNumber,
+        voucherDate: originalDate,
+        narration: originalOrm.narration,
+        totalAmount: originalOrm.totalAmount.toString(),
+        entries: originalOrm.entries.map((e) => ({ ledgerId: e.ledgerId, entryType: e.entryType, amount: e.amount.toString(), narration: e.narration })),
+      };
+      const afterSnapshot = {
+        voucherId: newId,
+        voucherNumber: newNumber,
+        voucherDate: dto.voucherDate,
+        narration: dto.narration ?? null,
+        totalAmount: newDomain.getTotalDebit().toFixed4(),
+        entries: dto.entries,
+        reversalVoucherId: reversalId,
+        amendedFromId: voucherId,
+      };
+
+      const outbox = new OutboxOrmEntity();
+      outbox.tenantId = tenantId;
+      outbox.aggregateType = 'VOUCHER';
+      outbox.aggregateId = newId;
+      outbox.eventType = 'VOUCHER_AMENDED';
+      outbox.payload = { companyId, originalVoucherId: voucherId, reversalVoucherId: reversalId, newVoucherId: newId, voucherType: originalDomain.voucherType };
+      outbox.status = OutboxStatus.PENDING;
+      await qr.manager.save(OutboxOrmEntity, outbox);
+
+      const audit = new AuditLogOrmEntity();
+      audit.tenantId = tenantId;
+      audit.companyId = companyId;
+      audit.actorId = userId;
+      audit.entityType = 'VOUCHER';
+      audit.entityId = voucherId;
+      audit.action = 'AMEND';
+      audit.payloadBefore = beforeSnapshot;
+      audit.payloadAfter = afterSnapshot;
+      audit.recordHash = crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ beforeSnapshot, afterSnapshot }) + Date.now().toString())
+        .digest('hex');
+      await qr.manager.save(AuditLogOrmEntity, audit);
+
+      return {
+        voucher: newDomain,
+        reversal: reversalDomain,
+        original: { id: voucherId, voucherNumber: originalOrm.voucherNumber },
+        impact: {
+          reportsRecomputed: true as const,
+          importRowsRelinked: importRows.length,
+          discoveryTicketsRelinked: tickets.length,
+          bankMatchesKept: bankKept,
+          bankMatchesReleased: bankReleased,
+          tallyPostingsToResync: tally?.n ?? 0,
+        },
+      };
+    });
+  }
+
   async listVouchers(
     tenantId: string,
     companyId: string,
@@ -211,36 +516,45 @@ export class VoucherService {
     },
   ): Promise<any[]> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const qb = qr.manager
+      const idQb = qr.manager
+        .getRepository(VoucherOrmEntity)
+        .createQueryBuilder('v')
+        .select('v.id', 'id')
+        .where('v.tenant_id = :tenantId', { tenantId })
+        .andWhere('v.company_id = :companyId', { companyId })
+        .orderBy('v.voucher_date', 'DESC')
+        .addOrderBy('v.created_at', 'DESC')
+        .limit(filters?.limit || 100);
+
+      if (filters?.voucherType) {
+        idQb.andWhere('v.voucher_type = :vType', { vType: filters.voucherType });
+      }
+      if (filters?.status) {
+        idQb.andWhere('v.status = :status', { status: filters.status });
+      }
+      if (filters?.fromDate) {
+        idQb.andWhere('v.voucher_date >= :fromDate', { fromDate: filters.fromDate });
+      }
+      if (filters?.toDate) {
+        idQb.andWhere('v.voucher_date <= :toDate', { toDate: filters.toDate });
+      }
+
+      const idRows = await idQb.getRawMany();
+      const ids = idRows.map((r) => r.id);
+      if (ids.length === 0) return [];
+
+      const vouchers = await qr.manager
         .getRepository(VoucherOrmEntity)
         .createQueryBuilder('v')
         .leftJoinAndSelect('v.entries', 'entries')
         .leftJoinAndSelect('entries.ledger', 'ledger')
-        .where('v.tenant_id = :tenantId', { tenantId })
-        .andWhere('v.company_id = :companyId', { companyId })
+        .where('v.id IN (:...ids)', { ids })
         .orderBy('v.voucher_date', 'DESC')
-        .addOrderBy('v.created_at', 'DESC');
+        .addOrderBy('v.created_at', 'DESC')
+        .getMany();
 
-      if (filters?.voucherType) {
-        qb.andWhere('v.voucher_type = :vType', { vType: filters.voucherType });
-      }
-      if (filters?.status) {
-        qb.andWhere('v.status = :status', { status: filters.status });
-      }
-      if (filters?.fromDate) {
-        qb.andWhere('v.voucher_date >= :fromDate', { fromDate: filters.fromDate });
-      }
-      if (filters?.toDate) {
-        qb.andWhere('v.voucher_date <= :toDate', { toDate: filters.toDate });
-      }
+      const links = await this.loadLinks(qr, tenantId, ids);
 
-      if (filters?.limit) {
-        qb.take(filters.limit);
-      } else {
-        qb.take(100);
-      }
-
-      const vouchers = await qb.getMany();
       return vouchers.map((v) => ({
         id: v.id,
         voucherType: v.voucherType,
@@ -250,11 +564,15 @@ export class VoucherService {
         totalAmount: Number(v.totalAmount),
         narration: v.narration,
         reversalOfId: v.reversalOfId,
-        entries: v.entries.map((e) => ({
+        amendedFromId: v.amendedFromId ?? null,
+        linkedInvoice: links.invoices.get(v.id) ?? null,
+        ...this.editability(v, links.invoices.get(v.id), links.settlements.get(v.id)),
+        entries: (v.entries || []).map((e) => ({
           id: e.id,
           ledgerId: e.ledgerId,
           ledgerName: e.ledger?.name,
           ledgerCode: e.ledger?.code,
+          ledger: e.ledger ? { id: e.ledger.id, name: e.ledger.name, code: e.ledger.code } : undefined,
           entryType: e.entryType,
           amount: Number(e.amount),
         })),
@@ -266,34 +584,144 @@ export class VoucherService {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
       const v = await qr.manager.findOne(VoucherOrmEntity, {
         where: { id: voucherId, tenantId, companyId },
-        relations: ['entries', 'entries.ledger', 'branch', 'financialYear'],
+        relations: ['entries', 'entries.ledger', 'entries.ledger.group', 'branch', 'financialYear'],
       });
 
       if (!v) {
         throw new NotFoundException(`Voucher ${voucherId} not found.`);
       }
 
+      const links = await this.loadLinks(qr, tenantId, [v.id]);
+      const invoice = links.invoices.get(v.id);
+      const settlement = links.settlements.get(v.id);
+
+      const [reversedBy] = await qr.query(
+        `SELECT id, voucher_number AS "voucherNumber" FROM vouchers WHERE reversal_of_id = $1 AND tenant_id = $2 LIMIT 1`,
+        [v.id, tenantId],
+      );
+      const [amendedTo] = await qr.query(
+        `SELECT id, voucher_number AS "voucherNumber" FROM vouchers WHERE amended_from_id = $1 AND tenant_id = $2 LIMIT 1`,
+        [v.id, tenantId],
+      );
+      const related = async (id?: string | null) =>
+        id
+          ? (
+              await qr.query(
+                `SELECT id, voucher_number AS "voucherNumber" FROM vouchers WHERE id = $1 AND tenant_id = $2`,
+                [id, tenantId],
+              )
+            )[0] ?? null
+          : null;
+      const reversalOf = await related(v.reversalOfId);
+      const amendedFrom = await related(v.amendedFromId);
+
+      const [creator] = v.createdBy
+        ? await qr.query(
+            `SELECT first_name AS "firstName", last_name AS "lastName" FROM users WHERE id = $1 AND tenant_id = $2`,
+            [v.createdBy, tenantId],
+          )
+        : [];
+      const [recon] = await qr.query(
+        `SELECT COUNT(*)::int AS n FROM bank_reconciliation_items WHERE voucher_id = $1 AND tenant_id = $2`,
+        [v.id, tenantId],
+      );
+      const [imp] = await qr.query(
+        `SELECT batch_id AS "batchId" FROM import_rows WHERE generated_voucher_id = $1 AND tenant_id = $2 LIMIT 1`,
+        [v.id, tenantId],
+      );
+
       return {
         id: v.id,
+        companyId: v.companyId,
         voucherType: v.voucherType,
         voucherNumber: v.voucherNumber,
         voucherDate: v.voucherDate,
         status: v.status,
         totalAmount: Number(v.totalAmount),
         narration: v.narration,
-        branch: v.branch ? { id: v.branch.id, name: v.branch.branchName } : null,
+        branchId: v.branchId,
+        financialYearId: v.financialYearId,
+        branch: v.branch
+          ? { id: v.branch.id, name: v.branch.branchName, gstin: v.branch.gstin ?? null, stateCode: v.branch.stateCode, addressLine1: v.branch.addressLine1 ?? null, pincode: v.branch.pincode ?? null }
+          : null,
         financialYear: v.financialYear ? { id: v.financialYear.id, name: v.financialYear.name } : null,
         reversalOfId: v.reversalOfId,
-        entries: v.entries.map((e) => ({
-          id: e.id,
-          ledgerId: e.ledgerId,
-          ledgerName: e.ledger?.name,
-          ledgerCode: e.ledger?.code,
-          entryType: e.entryType,
-          amount: Number(e.amount),
-        })),
+        reversalOf,
+        reversedBy: reversedBy ?? null,
+        amendedFrom,
+        amendedTo: amendedTo ?? null,
+        createdAt: v.createdAt,
+        createdByName: creator ? `${creator.firstName} ${creator.lastName}`.trim() : null,
+        linkedInvoice: invoice ?? null,
+        importBatchId: imp?.batchId ?? null,
+        reconciledCount: recon?.n ?? 0,
+        ...this.editability(v, invoice, settlement),
+        entries: [...v.entries]
+          .sort((a, b) => a.lineIndex - b.lineIndex)
+          .map((e) => ({
+            id: e.id,
+            ledgerId: e.ledgerId,
+            ledgerName: e.ledger?.name,
+            ledgerCode: e.ledger?.code,
+            ledger: e.ledger
+              ? {
+                  id: e.ledger.id,
+                  code: e.ledger.code,
+                  name: e.ledger.name,
+                  groupName: e.ledger.group?.name ?? null,
+                  groupNature: e.ledger.group?.nature ?? null,
+                  groupSystemKey: e.ledger.group?.systemKey ?? null,
+                  isBankOrCash: e.ledger.isBankOrCash,
+                  gstTaxType: e.ledger.gstTaxType ?? null,
+                }
+              : undefined,
+            entryType: e.entryType,
+            amount: Number(e.amount),
+            narration: e.narration ?? null,
+            lineIndex: e.lineIndex,
+          })),
       };
     });
+  }
+
+  /** Invoices / gateway settlements that own a voucher; they decide whether it can be edited here. */
+  private async loadLinks(qr: QueryRunner, tenantId: string, ids: string[]) {
+    const invoices = new Map<string, { id: string; invoiceNumber: string; documentType: string }>();
+    const settlements = new Map<string, { settlementId: string }>();
+    if (ids.length === 0) return { invoices, settlements };
+    const inv = await qr.query(
+      `SELECT id, voucher_id AS "voucherId", invoice_number AS "invoiceNumber", document_type AS "documentType"
+         FROM invoices WHERE tenant_id = $1 AND voucher_id = ANY($2::uuid[])`,
+      [tenantId, ids],
+    );
+    for (const r of inv) invoices.set(r.voucherId, { id: r.id, invoiceNumber: r.invoiceNumber, documentType: r.documentType });
+    const gs = await qr.query(
+      `SELECT voucher_id AS "voucherId", settlement_id AS "settlementId"
+         FROM gateway_settlements WHERE tenant_id = $1 AND voucher_id = ANY($2::uuid[])`,
+      [tenantId, ids],
+    );
+    for (const r of gs) settlements.set(r.voucherId, { settlementId: r.settlementId });
+    return { invoices, settlements };
+  }
+
+  /**
+   * Single source of truth for what the UI may offer on a voucher. Posted
+   * vouchers are immutable, so "edit" means amend (reverse + repost); documents
+   * that own their voucher must be changed from the document instead.
+   */
+  private editability(
+    v: { status: VoucherStatus; reversalOfId?: string | null },
+    invoice?: { invoiceNumber: string } | null,
+    settlement?: { settlementId: string } | null,
+  ): { canEdit: boolean; canReverse: boolean; lockedReason: string | null } {
+    const canReverse = v.status === VoucherStatus.POSTED && !v.reversalOfId;
+    let lockedReason: string | null = null;
+    if (v.status === VoucherStatus.REVERSED) lockedReason = 'This voucher has been reversed and can no longer be changed.';
+    else if (v.status !== VoucherStatus.POSTED) lockedReason = 'Only posted vouchers can be edited.';
+    else if (v.reversalOfId) lockedReason = 'This is a reversal entry; it is part of the audit trail and cannot be edited.';
+    else if (invoice) lockedReason = `This voucher was generated by invoice ${invoice.invoiceNumber}. Edit or cancel the invoice instead so both stay in step.`;
+    else if (settlement) lockedReason = `This voucher belongs to payment-gateway settlement ${settlement.settlementId}. Change the settlement instead.`;
+    return { canEdit: lockedReason === null, canReverse, lockedReason };
   }
 
   private async allocateSequenceNumber(
