@@ -52,11 +52,13 @@ playwright-report/
 test-results/
 *.tsbuildinfo
 
-<<<<<<< HEAD
+# Playwright traces (contain characters that are invalid in Windows file names)
 tests/e2e/production/traces/
-tests/e2e/production/traces/
-tests/e2e/production/traces/
-=======
+
+# Local-only test credentials
 docs/test-plan/TEST-ACCOUNT.local.md
->>>>>>> 8d37e345a8a23d0dfee9055466e5d85509a348e7
-tests/e2e/production/traces/
+
+# UI review / audit screenshots and notes (local working material, not for the repo)
+docs/ui-audit/
+docs/ui-review-*/
+docs/vault-screens/
