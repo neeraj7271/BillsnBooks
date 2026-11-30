@@ -52,3 +52,5 @@ playwright-report/
 test-results/
 *.tsbuildinfo
 
+tests/e2e/production/traces/
+tests/e2e/production/traces/
