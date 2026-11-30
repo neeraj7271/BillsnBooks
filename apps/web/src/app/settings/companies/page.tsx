@@ -13,7 +13,7 @@ import {
   CheckCircle2,
   ShieldCheck,
 } from 'lucide-react';
-import { Button, Badge, Card, CardHeader, CardTitle, CardContent, LoadingState, MonoCopyable } from '@platform/ui';
+import { Button, Badge, Card, CardHeader, CardTitle, CardContent, LoadingState, MonoCopyable, toast } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { CompanyDialog } from './company-dialog';
@@ -31,7 +31,6 @@ export default function CompaniesPage() {
   const [companies, setCompanies] = useState<any[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
 
   // Modals state
   const [newCompanyModalOpen, setNewCompanyModalOpen] = useState(false);
@@ -65,7 +64,7 @@ export default function CompaniesPage() {
 
   const handleSwitchWorkingCompany = (companyId: string, legalName: string) => {
     setWorkingCompanyId(companyId);
-    setSuccess(`Active working company switched to "${legalName}". All ledger operations, invoices, and catalog masters are now scoped to this entity.`);
+    toast.success(`Active company switched to "${legalName}".`);
   };
 
   const totalBranches = companies.reduce(
@@ -114,7 +113,7 @@ export default function CompaniesPage() {
 
       {/* Stats Summary Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="p-4 rounded-2xl border border-default bg-surface shadow-xs flex items-center justify-between">
+        <div className="p-4 rounded-xl border border-subtle bg-surface shadow-card flex items-center justify-between">
           <div>
             <div className="text-[11px] font-bold uppercase tracking-wider text-muted">
               Registered Companies
@@ -128,7 +127,7 @@ export default function CompaniesPage() {
           </div>
         </div>
 
-        <div className="p-4 rounded-2xl border border-default bg-surface shadow-xs flex items-center justify-between">
+        <div className="p-4 rounded-xl border border-subtle bg-surface shadow-card flex items-center justify-between">
           <div>
             <div className="text-[11px] font-bold uppercase tracking-wider text-muted">
               Operating Branches & GSTINs
@@ -142,7 +141,7 @@ export default function CompaniesPage() {
           </div>
         </div>
 
-        <div className="p-4 rounded-2xl border border-default bg-surface shadow-xs flex items-center justify-between">
+        <div className="p-4 rounded-xl border border-subtle bg-surface shadow-card flex items-center justify-between">
           <div>
             <div className="text-[11px] font-bold uppercase tracking-wider text-muted">
               Working Workspace Entity
@@ -157,24 +156,8 @@ export default function CompaniesPage() {
         </div>
       </div>
 
-      {success && (
-        <div className="p-3.5 rounded-xl bg-status-success-subtle border border-default text-xs text-status-success-text font-medium flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-status-success-text shrink-0" />
-            <span>{success}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSuccess(null)}
-            className="text-xs text-status-success-text hover:underline"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
       {error && (
-        <div className="p-3.5 rounded-xl bg-status-danger-subtle border border-default text-xs text-status-danger-text font-medium flex items-center justify-between gap-2">
+        <div className="p-3.5 rounded-xl bg-status-danger-subtle border border-subtle text-xs text-status-danger-text font-medium flex items-center justify-between gap-2">
           <span>{error}</span>
           <button
             type="button"
@@ -191,7 +174,7 @@ export default function CompaniesPage() {
         {loading ? (
           <LoadingState variant="cards" rows={4} />
         ) : companies.length === 0 ? (
-          <div className="text-center py-12 px-4 rounded-2xl border-2 border-dashed border-default bg-surface p-8 shadow-xs">
+          <div className="text-center py-12 px-4 rounded-xl border border-dashed border-subtle bg-surface p-8 shadow-card">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-status-info-subtle text-status-info-text">
               <Building2 className="h-6 w-6" />
             </div>
@@ -220,15 +203,15 @@ export default function CompaniesPage() {
           return (
             <Card
               key={company.id}
-              className={`overflow-hidden border transition shadow-xs ${
+              className={`overflow-hidden border transition shadow-card ${
                 isWorking
                   ? 'border-focus ring-2 ring-focus-ring/20'
-                  : 'border-default'
+                  : 'border-subtle'
               } bg-surface`}
             >
               <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between py-4 px-6 border-b border-subtle bg-surface-sunken gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-xl bg-status-info-subtle text-status-info-text border border-default flex items-center justify-center font-bold shadow-xs shrink-0">
+                  <div className="h-10 w-10 rounded-xl bg-status-info-subtle text-status-info-text flex items-center justify-center font-bold shrink-0">
                     <Building2 className="h-5 w-5" />
                   </div>
                   <div>
@@ -317,7 +300,7 @@ export default function CompaniesPage() {
                     {branches.map((branch: any) => (
                       <div
                         key={branch.id}
-                        className="p-4 rounded-xl border border-default bg-surface-sunken text-xs space-y-2 hover:border-strong transition-colors shadow-xs"
+                        className="p-4 rounded-xl bg-surface-sunken text-xs space-y-2 transition-colors"
                       >
                         <div className="flex items-center justify-between">
                           <span className="font-bold text-primary text-sm">
@@ -366,7 +349,7 @@ export default function CompaniesPage() {
         open={newCompanyModalOpen}
         onOpenChange={setNewCompanyModalOpen}
         onSuccess={(name) => {
-          setSuccess(`Company "${name}" registered with auto-provisioned Chart of Accounts!`);
+          toast.success(`Company "${name}" registered with auto-provisioned Chart of Accounts!`);
           loadCompanies();
           refreshCompanies();
         }}
@@ -378,7 +361,7 @@ export default function CompaniesPage() {
         onOpenChange={(open) => !open && setSelectedCompanyForEdit(null)}
         initialData={selectedCompanyForEdit}
         onSuccess={(name) => {
-          setSuccess(`Company "${name}" profile updated successfully.`);
+          toast.success(`Company "${name}" profile updated successfully.`);
           loadCompanies();
           refreshCompanies();
           setSelectedCompanyForEdit(null);
@@ -406,7 +389,7 @@ export default function CompaniesPage() {
         companyId={branchTargetCompanyId}
         onOpenChange={setBranchModalOpen}
         onSuccess={(name) => {
-          setSuccess(`Branch "${name}" added successfully.`);
+          toast.success(`Branch "${name}" added successfully.`);
           loadCompanies();
           refreshCompanies();
         }}

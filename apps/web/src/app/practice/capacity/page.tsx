@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { Card, CardContent, Button, Badge } from '@platform/ui';
+import Link from 'next/link';
+import { Card, CardContent, Button, Badge, EmptyState } from '@platform/ui';
 import { Users, AlertTriangle, ArrowRightLeft } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
 
@@ -45,13 +46,28 @@ export default function CapacityPlanningPage() {
       </div>
 
       {banner && (
-        <div className="p-3 rounded-xl bg-status-success-subtle border border-default text-xs text-status-success-text font-semibold">
+        <div className="p-3 rounded-xl bg-status-success-subtle border border-subtle shadow-card text-xs text-status-success-text font-semibold">
           {banner}
         </div>
       )}
 
       {loading ? (
         <div className="p-8 text-center text-sm text-text-muted">Loading capacity heatmap...</div>
+      ) : (data.staff || []).length === 0 ? (
+        <Card>
+          <CardContent className="p-5">
+            <EmptyState
+              icon={<Users className="h-6 w-6 text-muted" />}
+              title="No team members in capacity plan"
+              description="Add colleagues and set weekly capacity hours to balance compliance workloads."
+              action={
+                <Link href="/practice/team">
+                  <Button size="sm" variant="primary">Manage Team</Button>
+                </Link>
+              }
+            />
+          </CardContent>
+        </Card>
       ) : (
         <Card>
           <CardContent className="p-5 overflow-x-auto">
@@ -73,7 +89,9 @@ export default function CapacityPlanningPage() {
                   <tr key={s.userId} className={s.isOverloaded ? 'bg-status-danger-subtle/30' : ''}>
                     <td className="py-3 px-3">
                       <div className="font-semibold text-text-primary flex items-center gap-1.5">
-                        {s.name}
+                        <Link href={`/practice/jobs?assignedToUserId=${s.userId}`} className="hover:text-brand-text hover:underline">
+                          {s.name}
+                        </Link>
                         {s.isOverloaded && (
                           <Badge variant="danger" size="xs">
                             <AlertTriangle className="h-3 w-3 mr-0.5" /> Overloaded
@@ -116,7 +134,7 @@ export default function CapacityPlanningPage() {
             </h2>
             <div className="space-y-2">
               {data.unassignedJobs.slice(0, 12).map((j: any) => (
-                <div key={j.id} className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-default bg-surface-muted">
+                <div key={j.id} className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-surface-sunken">
                   <div>
                     <div className="text-xs font-semibold text-text-primary">{j.title}</div>
                     <div className="text-[11px] text-text-secondary">{j.clientName} · Due {j.dueDate}</div>

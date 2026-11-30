@@ -349,7 +349,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl rounded-2xl border border-default bg-surface shadow-2xl overflow-hidden flex flex-col max-h-[75vh]"
+        className="w-full max-w-xl rounded-xl border border-subtle bg-surface-raised shadow-popover overflow-hidden flex flex-col max-h-[75vh]"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -430,7 +430,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
             <span>↵ Select</span>
             <span>ESC Close</span>
           </div>
-          <span className="font-mono text-[10px] text-muted">Antigravity Command Palette</span>
+          <span className="font-mono text-[10px] text-muted">BillsNBooks Command Palette</span>
         </div>
       </div>
     </div>

@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, Suspense, useMemo } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   Plus,
   RefreshCw,
@@ -16,6 +16,8 @@ import {
   X,
   Play,
   Tag,
+  ShieldCheck,
+  Layers,
 } from 'lucide-react';
 import {
   Button,
@@ -27,8 +29,11 @@ import {
   DialogHeader,
   DialogTitle,
   DialogFooter,
+  EmptyState,
 } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
+import { ReviewInboxView } from '../reviews/review-inbox-view';
+import { ComplianceTasksView } from '../tasks/tasks-view';
 
 const DEFAULT_STAGES = [
   { key: 'BACKLOG', label: 'Backlog' },
@@ -306,7 +311,7 @@ function JobsPipelineContent() {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="inline-flex rounded-xl border border-default bg-surface p-0.5">
+          <div className="inline-flex rounded-xl bg-surface-sunken p-0.5">
             <button
               type="button"
               onClick={() => setView('KANBAN')}
@@ -355,7 +360,7 @@ function JobsPipelineContent() {
       </div>
 
       {/* Filters Bar */}
-      <div className="grid grid-cols-2 md:grid-cols-6 gap-2 rounded-2xl border border-default bg-surface p-3">
+      <div className="grid grid-cols-2 md:grid-cols-6 gap-2 rounded-xl border border-subtle bg-surface p-3 shadow-card">
         <Input
           value={searchFilter}
           onChange={(e) => setSearchFilter(e.target.value)}
@@ -427,8 +432,29 @@ function JobsPipelineContent() {
         </div>
       )}
 
+      {/* EMPTY STATE */}
+      {!loading && filteredJobs.length === 0 && (
+        <div className="rounded-xl border border-subtle bg-surface p-6 shadow-card">
+          <EmptyState
+            icon={<Layers className="h-6 w-6 text-muted" />}
+            title="No jobs yet"
+            description="Jobs are created when a client signs an engagement — or add one now."
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                  New Job
+                </Button>
+                <Link href="/practice/proposals/new">
+                  <Button variant="outline" size="sm">New Proposal</Button>
+                </Link>
+              </div>
+            }
+          />
+        </div>
+      )}
+
       {/* KANBAN BOARD */}
-      {view === 'KANBAN' && (
+      {(loading || filteredJobs.length > 0) && view === 'KANBAN' && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 items-start">
           {activeColumns.map((stage: any) => {
             const stageJobs = filteredJobs.filter((j) => j.stage === stage.key);
@@ -443,7 +469,7 @@ function JobsPipelineContent() {
                     setDraggedJobId(null);
                   }
                 }}
-                className="rounded-2xl border border-default bg-surface-sunken/50 p-3 min-h-[380px] space-y-2.5"
+                className="rounded-xl bg-surface-sunken/70 p-3 min-h-[380px] space-y-2.5"
               >
                 <div className="flex items-center justify-between px-1">
                   <span className="text-xs font-bold uppercase tracking-wider text-primary">{stage.label}</span>
@@ -460,7 +486,7 @@ function JobsPipelineContent() {
                         draggable
                         onDragStart={() => setDraggedJobId(job.id)}
                         onClick={() => openJobDetail(job.id)}
-                        className="cursor-pointer rounded-xl border border-default bg-surface p-3 shadow-2xs hover:border-brand transition space-y-2"
+                        className="cursor-pointer rounded-xl border border-subtle bg-surface p-3 shadow-card hover:shadow-card-hover transition-shadow space-y-2"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <span className="text-xs font-bold text-primary leading-snug">{job.title}</span>
@@ -491,7 +517,7 @@ function JobsPipelineContent() {
 
       {/* LIST VIEW */}
       {view === 'LIST' && (
-        <div className="rounded-2xl border border-default bg-surface overflow-x-auto">
+        <div className="rounded-xl border border-subtle bg-surface shadow-card overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-default bg-surface-sunken/50 text-[11px] font-bold uppercase text-muted">
@@ -528,7 +554,7 @@ function JobsPipelineContent() {
             <div
               key={job.id}
               onClick={() => openJobDetail(job.id)}
-              className="cursor-pointer rounded-xl border border-default bg-surface p-4 flex items-center justify-between hover:border-brand"
+              className="cursor-pointer rounded-xl border border-subtle bg-surface p-4 shadow-card hover:shadow-card-hover transition-shadow flex items-center justify-between"
             >
               <div>
                 <div className="text-xs font-bold text-primary">{job.title}</div>
@@ -590,7 +616,7 @@ function JobsPipelineContent() {
               </div>
 
               {showInlineSvc && (
-                <div className="p-2.5 rounded-xl border border-default bg-surface-sunken space-y-2">
+                <div className="p-2.5 rounded-xl bg-surface-sunken space-y-2">
                   <div className="text-[11px] font-bold text-primary">New Custom Service</div>
                   <Input
                     value={inlineSvcName}
@@ -721,7 +747,7 @@ function JobsPipelineContent() {
             </div>
 
             {/* Maker-Checker Review & Sign-off Engine */}
-            <div className="p-3 rounded-xl border border-default bg-surface-sunken/40 space-y-2.5">
+            <div className="p-3 rounded-xl bg-surface-sunken space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase text-muted">Review &amp; Sign-off ({reviewMode})</span>
                 {selectedJob.reviewStatus !== 'IN_REVIEW' && selectedJob.reviewStatus !== 'SIGNED_OFF' && (
@@ -896,7 +922,7 @@ function JobsPipelineContent() {
                     key={item.id}
                     type="button"
                     onClick={() => handleToggleChecklist(selectedJob.id, item.id)}
-                    className="w-full flex items-center justify-between p-2.5 rounded-xl border border-default bg-surface-sunken/40 hover:bg-surface-sunken text-left"
+                    className="w-full flex items-center justify-between p-2.5 rounded-xl bg-surface-sunken/60 hover:bg-surface-sunken text-left"
                   >
                     <span className="flex items-center gap-2 text-xs">
                       {item.completed ? (
@@ -1039,10 +1065,80 @@ function JobsPipelineContent() {
   );
 }
 
+function PracticeJobsContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const rawTab = searchParams.get('tab');
+  const activeTab: 'pipeline' | 'review' | 'tasks' =
+    rawTab === 'review' ? 'review' : rawTab === 'tasks' ? 'tasks' : 'pipeline';
+
+  const switchTab = (nextTab: 'pipeline' | 'review' | 'tasks') => {
+    const params = new URLSearchParams(searchParams.toString());
+    if (nextTab === 'pipeline') {
+      params.delete('tab');
+    } else {
+      params.set('tab', nextTab);
+    }
+    const qs = params.toString();
+    router.replace(qs ? `/practice/jobs?${qs}` : '/practice/jobs');
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Top Workspace Tabs */}
+      <div className="flex items-center justify-between gap-4 border-b border-subtle pb-3">
+        <div className="inline-flex rounded-xl bg-surface-sunken p-1 gap-1">
+          <button
+            type="button"
+            onClick={() => switchTab('pipeline')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+              activeTab === 'pipeline'
+                ? 'bg-surface text-primary shadow-xs'
+                : 'text-muted hover:text-primary'
+            }`}
+          >
+            <Columns3 className="h-3.5 w-3.5" /> Pipeline
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('review')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+              activeTab === 'review'
+                ? 'bg-surface text-primary shadow-xs'
+                : 'text-muted hover:text-primary'
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" /> Review queue
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('tasks')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+              activeTab === 'tasks'
+                ? 'bg-surface text-primary shadow-xs'
+                : 'text-muted hover:text-primary'
+            }`}
+          >
+            <CheckSquare className="h-3.5 w-3.5" /> Tasks
+          </button>
+        </div>
+      </div>
+
+      {activeTab === 'review' ? (
+        <ReviewInboxView />
+      ) : activeTab === 'tasks' ? (
+        <ComplianceTasksView />
+      ) : (
+        <JobsPipelineContent />
+      )}
+    </div>
+  );
+}
+
 export default function PracticeJobsPage() {
   return (
     <Suspense fallback={<div className="p-8 text-center text-xs text-muted">Loading jobs pipeline...</div>}>
-      <JobsPipelineContent />
+      <PracticeJobsContent />
     </Suspense>
   );
 }

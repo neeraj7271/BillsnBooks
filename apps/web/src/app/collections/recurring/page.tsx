@@ -8,6 +8,7 @@ import {
   DataTable,
   Card,
   type ColumnDef,
+  toast,
 } from '@platform/ui';
 import {
   CalendarClock,
@@ -35,7 +36,6 @@ export default function RecurringSchedulesPage() {
   const [openModal, setOpenModal] = useState(false);
   const [selectedSchedule, setSelectedSchedule] = useState<RecurringScheduleDto | null>(null);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   const { page, pageSize, setPage, setPageSize } = useTablePagination({
     storageKey: 'recurring_schedules',
@@ -76,10 +76,9 @@ export default function RecurringSchedulesPage() {
 
   const handleTriggerRun = async (schedule: RecurringScheduleDto) => {
     setActionLoadingId(schedule.id);
-    setSuccessMessage(null);
     try {
       const res = await apiClient.triggerRecurringRun(undefined, schedule.id);
-      setSuccessMessage(
+      toast.success(
         `Successfully generated Invoice #${res.invoiceNumber} for ${schedule.partyName || 'Party'}! Next run scheduled for ${res.schedule.nextRunDate}.`,
       );
       await loadSchedules();
@@ -243,13 +242,6 @@ export default function RecurringSchedulesPage() {
           </Button>
         </div>
       </div>
-
-      {successMessage && (
-        <div className="p-3 bg-status-success-subtle border border-status-success rounded-xl text-status-success-text text-xs flex items-center gap-2">
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-status-success-text" />
-          <span>{successMessage}</span>
-        </div>
-      )}
 
       {/* KPI Stats Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

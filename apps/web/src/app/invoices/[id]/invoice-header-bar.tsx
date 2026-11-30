@@ -1,7 +1,7 @@
 import React from 'react';
 import Link from 'next/link';
+import { BackButton } from '@/components/back-button';
 import {
-  ArrowLeft,
   Printer,
   Download,
   CheckCircle2,
@@ -23,8 +23,6 @@ interface InvoiceHeaderBarProps {
   selectedTemplate: InvoiceTemplateId;
   onSelectTemplate: (templateId: InvoiceTemplateId) => void;
   onPrint: () => void;
-  onApprove?: () => void;
-  onTriggerReject?: () => void;
   onTriggerCancel: () => void;
   onOpenCustomizer?: () => void;
 }
@@ -35,35 +33,27 @@ export function InvoiceHeaderBar({
   selectedTemplate,
   onSelectTemplate,
   onPrint,
-  onApprove,
-  onTriggerReject,
   onTriggerCancel,
   onOpenCustomizer,
 }: InvoiceHeaderBarProps) {
   const isCancelled = invoice.status === 'CANCELLED';
   const isIssued = invoice.status === 'ISSUED';
-  const isPending = invoice.status === 'PENDING_APPROVAL' || invoice.status === 'DRAFT';
+  const isDraft = invoice.status === 'DRAFT';
 
   const statusVariant = isIssued
     ? 'success'
-    : invoice.status === 'PENDING_APPROVAL'
-    ? 'warning'
     : isCancelled
     ? 'danger'
     : 'neutral';
 
   const formatStatus = (status: string) => {
     switch (status) {
-      case 'PENDING_APPROVAL':
-        return 'Pending Approval';
       case 'ISSUED':
         return 'Issued';
       case 'CANCELLED':
         return 'Cancelled';
       case 'DRAFT':
         return 'Draft';
-      case 'REJECTED':
-        return 'Rejected';
       default:
         return status;
     }
@@ -75,13 +65,7 @@ export function InvoiceHeaderBar({
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         {/* Left: Back button & Document Identity */}
         <div className="flex items-center gap-3 min-w-0">
-          <Link
-            href="/invoices"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-default bg-surface text-secondary hover:text-primary transition shadow-2xs shrink-0"
-            title="Back to Invoices"
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Link>
+          <BackButton variant="link" fallbackUrl="/invoices" label="Back to invoices" className="shrink-0" />
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
               <h1 className="text-xl font-black text-primary font-mono tracking-tight whitespace-nowrap">
@@ -99,8 +83,8 @@ export function InvoiceHeaderBar({
 
         {/* Right: Clean Document Action Buttons */}
         <div className="flex items-center gap-2 flex-wrap shrink-0">
-          {/* Edit / Revise for Pending Approval */}
-          {isPending && (
+          {/* Edit for Draft */}
+          {isDraft && (
             <Button
               variant="outline"
               size="sm"
@@ -192,9 +176,9 @@ export function InvoiceHeaderBar({
       </div>
 
       {/* Invoice Template Selector Banner */}
-      <div className="p-3 rounded-2xl bg-surface border border-default shadow-2xs flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+      <div className="p-3 rounded-xl bg-surface border border-subtle shadow-card flex flex-col md:flex-row md:items-center md:justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="h-8 w-8 rounded-lg bg-brand-subtle border border-default flex items-center justify-center text-brand-text shrink-0">
+          <div className="h-8 w-8 rounded-lg bg-brand-subtle flex items-center justify-center text-brand-text shrink-0">
             <LayoutTemplate className="w-4 h-4" />
           </div>
           <div className="min-w-0">
@@ -211,7 +195,7 @@ export function InvoiceHeaderBar({
         </div>
 
         {/* Template Segmented Toggle Buttons */}
-        <div className="flex items-center gap-1.5 p-1 rounded-xl bg-surface-sunken border border-default shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-1.5 p-1 rounded-xl bg-surface-sunken shrink-0 overflow-x-auto">
           {INVOICE_TEMPLATES.map((tmpl) => {
             const isSelected = selectedTemplate === tmpl.id;
             return (

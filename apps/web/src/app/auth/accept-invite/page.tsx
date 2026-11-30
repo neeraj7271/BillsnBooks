@@ -3,7 +3,7 @@
 import React, { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Card, CardContent, Button, Input, FormField, Badge } from '@platform/ui';
-import { UserPlus } from 'lucide-react';
+import { UserPlus, Eye, EyeOff } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
 
 function AcceptInviteContent() {
@@ -15,6 +15,7 @@ function AcceptInviteContent() {
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -68,7 +69,7 @@ function AcceptInviteContent() {
           )}
 
           {info && (
-            <div className="p-3 rounded-xl bg-surface-muted border border-default text-xs space-y-1">
+            <div className="p-3 rounded-xl bg-surface-sunken text-xs space-y-1">
               <div>Firm: <strong>{info.firmName}</strong></div>
               <div>Email: <strong className="font-mono">{info.email}</strong></div>
               <div>Assigned Role: <Badge variant="brand" size="xs">{info.invitedRole}</Badge></div>
@@ -85,7 +86,23 @@ function AcceptInviteContent() {
               </FormField>
             </div>
             <FormField label="Create Password" required>
-              <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required placeholder="Min 8 characters" />
+              <Input
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                placeholder="Min 8 characters"
+                rightAddon={
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="text-muted hover:text-primary transition-colors p-0.5 rounded focus:outline-none"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                }
+              />
             </FormField>
             <Button type="submit" variant="primary" className="w-full" loading={submitting} disabled={!info}>
               Accept Invite &amp; Join Firm

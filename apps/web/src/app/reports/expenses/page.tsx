@@ -399,7 +399,7 @@ export default function ExpensesSuitePage() {
                 : 'border-transparent text-secondary hover:text-primary font-medium'
             }`}
           >
-            Purchases ItemWise
+            Purchases Ledger-Wise
           </button>
         </div>
 
@@ -564,16 +564,15 @@ export default function ExpensesSuitePage() {
                   <th className="py-2 px-3 w-12 text-center">Sr. No.</th>
                   <th className="py-2 px-3">
                     <div className="flex items-center gap-1">
-                      <span>Item / Product Name</span>
+                      <span>Purchase Ledger</span>
                       <ArrowUpDown className="h-3 w-3 opacity-60" />
                       <Search className="h-2.5 w-2.5 opacity-40 ml-0.5" />
                     </div>
                   </th>
-                  <th className="py-2 px-3">HSN / SAC</th>
-                  <th className="py-2 px-3 text-center">UOM</th>
-                  <th className="py-2 px-3 text-right">Qty Purchased</th>
-                  <th className="py-2 px-3 text-right">Avg Rate (₹)</th>
+                  <th className="py-2 px-3">Code</th>
+                  <th className="py-2 px-3 text-right">Vouchers</th>
                   <th className="py-2 px-3 text-right">Taxable (₹)</th>
+                  <th className="py-2 px-3 text-right">Input Tax (₹)</th>
                   <th className="py-2 px-3 text-right">Total (₹)</th>
                 </tr>
               ) : (
@@ -666,14 +665,13 @@ export default function ExpensesSuitePage() {
                           {r.itemName}
                         </span>
                       </td>
-                      <td className="py-2 px-3 font-mono text-muted text-[11px]">{r.hsnSacCode || '-'}</td>
-                      <td className="py-2 px-3 text-center uppercase font-mono text-[10px]">{r.uom}</td>
-                      <td className="py-2 px-3 text-right font-mono font-semibold">{r.quantityPurchased}</td>
-                      <td className="py-2 px-3 text-right font-mono text-[11px]">
-                        {formatMoney(r.avgPurchasePrice || 0)}
-                      </td>
+                      <td className="py-2 px-3 font-mono text-muted text-[11px]">{r.itemCode || '-'}</td>
+                      <td className="py-2 px-3 text-right font-mono font-semibold">{r.voucherCount ?? 0}</td>
                       <td className="py-2 px-3 text-right font-mono text-[11px]">
                         {formatMoney(r.taxableAmount || 0)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono text-[11px]">
+                        {formatMoney(r.totalTax || 0)}
                       </td>
                       <td className="py-2 px-3 text-right font-mono font-bold text-primary">
                         {formatMoney(r.totalAmount || 0)}

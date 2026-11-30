@@ -38,7 +38,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
       return (
         <div className="relative flex items-center w-full">
           {leftAddon && (
-            <div className={cn('absolute flex items-center pointer-events-none text-muted', size === 'sm' ? 'left-2' : 'left-3')}>
+            <div className={cn('absolute inset-y-0 flex items-center pointer-events-none text-muted', size === 'sm' ? 'left-2' : 'left-3')}>
               {leftAddon}
             </div>
           )}
@@ -47,14 +47,14 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
             className={cn(
               inputVariants({ variant, size }),
               leftAddon && (size === 'sm' ? 'pl-7' : 'pl-9'),
-              rightAddon && (size === 'sm' ? 'pr-6' : 'pr-9'),
+              rightAddon && (size === 'sm' ? 'pr-8' : 'pr-10'),
               className
             )}
             ref={ref}
             {...props}
           />
           {rightAddon && (
-            <div className={cn('absolute flex items-center pointer-events-none text-muted', size === 'sm' ? 'right-2' : 'right-3')}>
+            <div className={cn('absolute inset-y-0 flex items-center text-muted z-10', size === 'sm' ? 'right-2' : 'right-3')}>
               {rightAddon}
             </div>
           )}

@@ -81,7 +81,7 @@ export class PdfRenderService implements OnModuleDestroy {
     const page = await context.newPage();
     try {
       await page.setContent(html, { waitUntil: 'load' });
-      const firm = (opts?.firmName || 'Antigravity Books').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const firm = (opts?.firmName || 'BillsnBooks').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       const pdfBytes = await page.pdf({
         format: 'A4',
         printBackground: true,

@@ -206,12 +206,17 @@ export default function ArAgeingPage() {
       ),
     },
     {
-      header: 'Amount',
-      key: 'totalAmount',
+      header: 'Outstanding',
+      key: 'outstandingAmount',
       cell: (row) => (
-        <span className="font-extrabold text-primary tabular-nums text-xs">
-          {formatInr(row.totalAmount)}
-        </span>
+        <div className="flex flex-col">
+          <span className="font-extrabold text-primary tabular-nums text-xs">
+            {formatInr(row.outstandingAmount ?? row.totalAmount)}
+          </span>
+          {row.outstandingAmount !== undefined && Number(row.outstandingAmount) !== Number(row.totalAmount) && (
+            <span className="text-[10px] text-muted tabular-nums">of {formatInr(row.totalAmount)}</span>
+          )}
+        </div>
       ),
     },
     {

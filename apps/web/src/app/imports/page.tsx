@@ -2,6 +2,9 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { Trash2 } from 'lucide-react';
+import { confirmDialog } from '@platform/ui';
 import {
   Card,
   CardHeader,
@@ -29,6 +32,7 @@ import { useCompany } from '@/lib/company-context';
 import { useTablePagination } from '@/hooks/use-table-pagination';
 
 export default function ImportsDashboardPage() {
+  const router = useRouter();
   const { activeCompanyId } = useCompany();
   const [batches, setBatches] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -64,19 +68,45 @@ export default function ImportsDashboardPage() {
 
   const getStatusBadge = (status: string) => {
     switch (status) {
-      case 'PENDING':
-        return <Badge variant="warning" size="xs">Processing</Badge>;
-      case 'PARSED':
-        return <Badge variant="info" size="xs">Ready for Review</Badge>;
-      case 'CLARIFICATION_NEEDED':
-        return <Badge variant="danger" size="xs">Clarifications</Badge>;
+      case 'UPLOADED':
+        return <Badge variant="warning" size="xs">Map columns</Badge>;
+      case 'MAPPING':
+        return <Badge variant="warning" size="xs">Needs fixes</Badge>;
+      case 'READY_FOR_APPROVAL':
+        return <Badge variant="info" size="xs">Ready to approve</Badge>;
+      case 'APPROVED':
+        return <Badge variant="info" size="xs">Approved</Badge>;
+      case 'POSTING':
+        return <Badge variant="info" size="xs">Posting…</Badge>;
       case 'POSTED':
       case 'COMPLETED':
         return <Badge variant="success" size="xs">Posted</Badge>;
       case 'FAILED':
-        return <Badge variant="danger" size="xs">Failed</Badge>;
+        return <Badge variant="danger" size="xs">Some rows failed</Badge>;
       default:
         return <Badge variant="neutral" size="xs">{status}</Badge>;
+    }
+  };
+
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  /** Deletes an import that posted nothing (the API refuses if any voucher was posted). */
+  const handleDelete = async (batch: any) => {
+    const ok = await confirmDialog({
+      title: 'Delete this import?',
+      description: `"${batch.fileName}" (${batch.totalRows || 0} rows) will be removed. You can upload the file again afterwards.`,
+      confirmLabel: 'Delete import',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    setDeletingId(batch.id);
+    try {
+      await apiClient.deleteImportBatch(activeCompanyId, batch.id);
+      setBatches((prev) => prev.filter((b) => b.id !== batch.id));
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not delete the import');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -104,7 +134,7 @@ export default function ImportsDashboardPage() {
       width: '140px',
       cell: (batch) => (
         <span className="text-xs text-secondary font-medium">
-          {batch.importType?.replace('_', ' ')}
+          {batch.importType?.replace(/_/g, ' ')}
         </span>
       ),
     },
@@ -153,15 +183,31 @@ export default function ImportsDashboardPage() {
       key: 'action',
       header: 'Action',
       align: 'right',
-      width: '150px',
-      cell: (batch) => (
-        <Link href={`/imports/${batch.id}/review`}>
-          <Button variant="outline" size="sm" className="h-8 text-xs shadow-2xs">
-            Review Cockpit
-            <ArrowRight className="h-3.5 w-3.5 ml-1.5" />
-          </Button>
-        </Link>
-      ),
+      width: '210px',
+      cell: (batch) => {
+        const hasPosted = batch.status === 'COMPLETED' || batch.status === 'POSTED' || batch.status === 'POSTING' || batch.status === 'FAILED';
+        return (
+          <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
+            <Link href={batch.status === 'UPLOADED' ? `/imports/new?batchId=${batch.id}` : `/imports/${batch.id}/review`}>
+              <Button variant="outline" size="sm" className="h-8 text-xs shadow-2xs">
+                {batch.status === 'UPLOADED' ? 'Map columns' : 'Review'}
+                <ArrowRight className="h-3.5 w-3.5 ml-1.5" />
+              </Button>
+            </Link>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-8 w-8 p-0"
+              aria-label={`Delete import ${batch.fileName}`}
+              title={hasPosted ? 'Imports with posted vouchers cannot be deleted' : 'Delete this import'}
+              disabled={batch.status === 'COMPLETED' || batch.status === 'POSTED' || batch.status === 'POSTING' || deletingId === batch.id}
+              onClick={() => handleDelete(batch)}
+            >
+              <Trash2 className="h-4 w-4 text-status-danger-text" />
+            </Button>
+          </div>
+        );
+      },
     },
   ];
 
@@ -195,7 +241,7 @@ export default function ImportsDashboardPage() {
 
       {/* Summary KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <Card className="border border-default bg-surface shadow-2xs">
+        <Card>
           <CardContent className="p-4">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-secondary uppercase tracking-wider">Total Batches</span>
@@ -210,7 +256,7 @@ export default function ImportsDashboardPage() {
           </CardContent>
         </Card>
 
-        <Card className="border border-default bg-surface shadow-2xs">
+        <Card>
           <CardContent className="p-4">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-secondary uppercase tracking-wider">Rows Ingested</span>
@@ -225,7 +271,7 @@ export default function ImportsDashboardPage() {
           </CardContent>
         </Card>
 
-        <Card className="border border-default bg-surface shadow-2xs">
+        <Card>
           <CardContent className="p-4">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-secondary uppercase tracking-wider">Completed Sessions</span>
@@ -252,9 +298,10 @@ export default function ImportsDashboardPage() {
         onPageChange={setPage}
         onPageSizeChange={setPageSize}
         storageKey="imports"
-        emptyTitle="No import batches"
-        emptyDescription="Upload a Tally XML or CSV register to stage transactions."
-        emptyAction={{ label: 'New Import', onClick: () => { window.location.href = '/imports/new'; } }}
+        onRowClick={(batch) => router.push(batch.status === 'UPLOADED' ? `/imports/new?batchId=${batch.id}` : `/imports/${batch.id}/review`)}
+        emptyTitle="No import batches yet"
+        emptyDescription="Import your sales, purchases, or bank statement from Excel/CSV — download a template to start."
+        emptyAction={{ label: 'New Import', onClick: () => router.push('/imports/new') }}
       />
     </div>
   );

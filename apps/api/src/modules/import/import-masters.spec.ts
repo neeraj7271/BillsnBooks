@@ -10,6 +10,16 @@ describe('ImportMastersService - Pre-Flight Missing Masters Scanner', () => {
     mockUow = {
       executeInTransaction: jest.fn().mockImplementation(async (cb) => {
         const mockQr = {
+          query: jest.fn().mockImplementation(async (sql: string) => {
+            if (sql.includes('FROM ledger_groups')) {
+              return [
+                { id: 'g-deb', parentId: null, name: 'Sundry Debtors', nature: 'ASSET', systemKey: 'GRP_SUNDRY_DEBTORS', tallyName: null, agp: false },
+                { id: 'g-cred', parentId: null, name: 'Sundry Creditors', nature: 'LIABILITY', systemKey: 'GRP_SUNDRY_CREDITORS', tallyName: null, agp: false },
+              ];
+            }
+            if (sql.includes('FROM parties')) return [{ name: 'Existing Client', gstin: null, partyCode: 'CUST-0001' }];
+            return [];
+          }),
           manager: {
             find: jest.fn().mockImplementation((entity: any) => {
               if (entity.name === 'PartyOrmEntity') {
@@ -132,5 +142,18 @@ describe('ImportMastersService - Pre-Flight Missing Masters Scanner', () => {
 
     expect(result.createdParties).toBe(1);
     expect(result.createdItems).toBe(1);
+  });
+
+  it('skips parties that already exist and rejects an invalid GSTIN', async () => {
+    const skip = await service.bulkResolveMasters('tenant-1', 'company-1', {
+      parties: [{ name: 'existing  client', partyType: PartyType.CUSTOMER, stateCode: '27' }],
+    });
+    expect(skip.createdParties).toBe(0);
+    expect(skip.skipped).toEqual(['existing  client']);
+    await expect(
+      service.bulkResolveMasters('tenant-1', 'company-1', {
+        parties: [{ name: 'Bad', partyType: PartyType.CUSTOMER, gstin: '27BAD', stateCode: '27' }],
+      }),
+    ).rejects.toThrow(/Invalid GSTIN/);
   });
 });

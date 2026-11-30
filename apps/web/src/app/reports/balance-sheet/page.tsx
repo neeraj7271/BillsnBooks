@@ -45,7 +45,7 @@ export default function BalanceSheetPage() {
   );
 
   const summary = data && (
-    <div className="rounded-xl border border-default bg-surface p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <div className="rounded-xl border border-subtle bg-surface p-5 shadow-card flex flex-col sm:flex-row sm:items-center justify-between gap-4">
       <span
         className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border ${
           data.isBalanced
@@ -100,7 +100,7 @@ export default function BalanceSheetPage() {
     >
       {data && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="rounded-xl border border-default bg-surface shadow-xs overflow-hidden flex flex-col justify-between">
+          <div className="rounded-xl border border-subtle bg-surface shadow-card overflow-hidden flex flex-col justify-between">
             <div>
               <div className="px-5 py-3.5 border-b border-default bg-brand-subtle flex items-center justify-between">
                 <span className="text-xs font-bold text-brand-text uppercase tracking-wide">
@@ -144,7 +144,7 @@ export default function BalanceSheetPage() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-default bg-surface shadow-xs overflow-hidden flex flex-col justify-between">
+          <div className="rounded-xl border border-subtle bg-surface shadow-card overflow-hidden flex flex-col justify-between">
             <div>
               <div className="px-5 py-3.5 border-b border-default bg-brand-subtle flex items-center justify-between">
                 <span className="text-xs font-bold text-brand-text uppercase tracking-wide">
@@ -161,10 +161,39 @@ export default function BalanceSheetPage() {
                   <span className="text-overline uppercase text-muted block border-b border-subtle pb-1">
                     Owner Equity &amp; Retained Earnings
                   </span>
+                  {(data.equityRows || []).map((r: any) => {
+                    const netVal = r.closingCredit - r.closingDebit;
+                    if (netVal === 0) return null;
+                    return (
+                      <div key={r.ledgerId} className="flex items-center justify-between text-xs hover:bg-row-hover rounded px-2 py-1 -mx-2">
+                        <div>
+                          <Link
+                            href={`/reports/general-ledger?ledgerId=${encodeURIComponent(r.ledgerId)}`}
+                            className="font-semibold text-primary hover:text-brand-text hover:underline block"
+                          >
+                            {r.ledgerName}
+                          </Link>
+                          <span className="text-caption text-muted font-mono">
+                            {r.groupName} ({r.ledgerCode})
+                          </span>
+                        </div>
+                        <MoneyText amount={netVal} className="font-semibold text-primary" />
+                      </div>
+                    );
+                  })}
+                  {Number(data.profitBroughtForward || 0) !== 0 && (
+                    <div className="flex items-center justify-between text-xs px-2 py-1 -mx-2">
+                      <div>
+                        <span className="font-semibold text-primary block">Profit &amp; Loss b/f (earlier years)</span>
+                        <span className="text-caption text-muted">Not yet transferred to reserves</span>
+                      </div>
+                      <MoneyText amount={Number(data.profitBroughtForward)} className="font-semibold text-primary" />
+                    </div>
+                  )}
                   <div className="flex items-center justify-between text-xs bg-status-success-subtle p-3 rounded-lg border border-status-success">
                     <div>
                       <span className="font-semibold text-status-success-text block">
-                        Current Year Net Profit (from P&amp;L)
+                        Current Year Net Profit (from P&amp;L, FY from {data.financialYearStart})
                       </span>
                       <span className="text-caption text-status-success-text">
                         Automatically rolled over from operations

@@ -1,3 +1,4 @@
+import { createPartyLedger } from './party-ledger.helper';
 import {
   Injectable,
   NotFoundException,
@@ -122,21 +123,14 @@ export class PartyService {
         partyCode = `${prefix}-${String(count + 1).padStart(4, '0')}`;
       }
 
-      // 4. Ledger Association
+      // 4. Ledger Association: an explicit ledger, or a dedicated new one.
+      // (Never the first ledger found in the group: that merged parties' balances.)
       let ledgerId = dto.ledgerId;
-      if (!ledgerId) {
-        const groupPattern = dto.partyType === PartyType.VENDOR ? '%Creditor%' : '%Debtor%';
-        const defaultLedger = await qr.manager
-          .createQueryBuilder(LedgerOrmEntity, 'ledger')
-          .innerJoin('ledger.group', 'grp')
-          .where('ledger.tenant_id = :tenantId', { tenantId })
-          .andWhere('ledger.company_id = :companyId', { companyId })
-          .andWhere('grp.name ILIKE :groupPattern', { groupPattern })
-          .getOne();
-
-        if (defaultLedger) {
-          ledgerId = defaultLedger.id;
-        }
+      if (ledgerId) {
+        const [own] = await qr.query(`SELECT 1 FROM ledgers WHERE id = $1 AND tenant_id = $2 AND company_id = $3`, [ledgerId, tenantId, companyId]);
+        if (!own) throw new BadRequestException('The selected ledger does not belong to this company.');
+      } else {
+        ledgerId = await createPartyLedger(qr, tenantId, companyId, { name: dto.name.trim(), partyCode, partyType: dto.partyType });
       }
 
       // 5. Persist Party Master Entity
@@ -300,7 +294,13 @@ export class PartyService {
       if (dto.billingPincode !== undefined) party.billingPincode = dto.billingPincode;
       if (dto.creditLimit !== undefined) party.creditLimit = new Decimal(dto.creditLimit || 0);
       if (dto.paymentTermsDays !== undefined) party.paymentTermsDays = dto.paymentTermsDays ? Number(dto.paymentTermsDays) : 0;
-      if (dto.ledgerId !== undefined) party.ledgerId = dto.ledgerId;
+      if (dto.ledgerId !== undefined) {
+        if (dto.ledgerId) {
+          const [own] = await qr.query(`SELECT 1 FROM ledgers WHERE id = $1 AND tenant_id = $2 AND company_id = $3`, [dto.ledgerId, tenantId, party.companyId]);
+          if (!own) throw new BadRequestException('The selected ledger does not belong to this company.');
+        }
+        party.ledgerId = dto.ledgerId;
+      }
       if (dto.isActive !== undefined) party.isActive = dto.isActive;
 
       const updated = await qr.manager.save(party);

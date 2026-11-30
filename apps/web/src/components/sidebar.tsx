@@ -157,7 +157,6 @@ export function Sidebar({
           items: [
             { label: 'Home', href: '/', icon: Layers },
             { label: 'Invoices', href: '/invoices', icon: FileText },
-            { label: 'Approvals', href: '/approvals', icon: CheckSquare },
             { label: 'Parties', href: '/parties', icon: Users },
             { label: 'Items', href: '/items', icon: Boxes },
             { label: 'Imports', href: '/imports', icon: FileSpreadsheet },
@@ -197,23 +196,16 @@ export function Sidebar({
                 ]
               : [
                   { label: 'Practice Hub', href: '/practice', icon: Briefcase },
-                  { label: 'Reviews', href: '/practice/reviews', icon: CheckSquare },
-                  { label: 'Proposals', href: '/practice/proposals', icon: FileText },
-                  { label: 'Jobs Pipeline', href: '/practice/jobs', icon: Layers },
                   { label: 'Clients', href: '/practice/clients', icon: Building2 },
-                  { label: 'Team', href: '/practice/team', icon: Users },
+                  { label: 'Jobs Pipeline', href: '/practice/jobs', icon: Layers },
+                  { label: 'Calendar', href: '/practice/calendar', icon: CalendarClock },
+                  { label: 'Notices', href: '/practice/notices', icon: Bell },
+                  { label: 'Documents', href: '/practice/documents', icon: FileSpreadsheet },
                   { label: 'Timesheets', href: '/practice/timesheets', icon: CalendarClock },
                   { label: 'Billing & WIP', href: '/practice/billing', icon: Receipt },
+                  { label: 'Proposals', href: '/practice/proposals', icon: FileText },
+                  { label: 'Team', href: '/practice/team', icon: Users },
                   { label: 'Capacity', href: '/practice/capacity', icon: Users },
-                  { label: 'Notices', href: '/practice/notices', icon: Bell },
-                  { label: 'Tasks', href: '/practice/tasks', icon: CheckSquare },
-                  { label: 'Calendar', href: '/practice/calendar', icon: CalendarClock },
-                  { label: 'Documents', href: '/practice/documents', icon: FileSpreadsheet },
-                  { label: 'Services', href: '/practice/settings/services', icon: Boxes },
-                  { label: 'Workflows', href: '/practice/settings/workflows', icon: Sliders },
-                  { label: 'Roles', href: '/practice/settings/roles', icon: Users },
-                  { label: 'Custom Fields', href: '/practice/settings/custom-fields', icon: Hash },
-                  { label: 'Reminders', href: '/practice/settings/templates', icon: Bell },
                   { label: 'Practice Settings', href: '/practice/settings', icon: Settings },
                 ],
         },
@@ -245,11 +237,11 @@ export function Sidebar({
         <div className="h-14 flex items-center justify-between px-4 border-b border-subtle shrink-0">
           <Link href="/" className="flex items-center gap-2.5 min-w-0">
             <div className="h-7 w-7 rounded-lg bg-brand text-inverse flex items-center justify-center font-bold text-xs shrink-0">
-              AB
+              BB
             </div>
             {!collapsed && (
               <div className="min-w-0">
-                <div className="text-sm font-bold text-primary truncate">Antigravity Books</div>
+                <div className="text-sm font-bold text-primary truncate">BillsNBooks</div>
                 {activeCompany?.legalName && (
                   <div className="text-[11px] text-muted truncate">{activeCompany.legalName}</div>
                 )}

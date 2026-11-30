@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { Card, CardContent, Button, Badge } from '@platform/ui';
 import { Settings, ShieldCheck, CheckCircle2 } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
+import { BackButton } from '@/components/back-button';
 
 export default function PracticeSettingsHubPage() {
   const [settings, setSettings] = useState<any>({ reviewMode: 'ENFORCED', colleagueCount: 1, suggestedMode: 'ENFORCED' });
@@ -33,7 +34,8 @@ export default function PracticeSettingsHubPage() {
 
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-6">
-      <div>
+      <div className="space-y-2">
+        <BackButton variant="link" fallbackUrl="/practice" label="Back to Practice" />
         <h1 className="text-2xl font-bold text-text-primary flex items-center gap-2">
           <Settings className="h-6 w-6 text-brand-primary" />
           Practice Settings &amp; Controls
@@ -102,12 +104,13 @@ export default function PracticeSettingsHubPage() {
       </Card>
 
       <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
-        <Link href="/practice/team" className="p-4 rounded-xl border border-default bg-surface hover:border-brand font-semibold text-text-primary">Team &amp; Colleagues →</Link>
-        <Link href="/practice/settings/roles" className="p-4 rounded-xl border border-default bg-surface hover:border-brand font-semibold text-text-primary">Permission &amp; Job Roles →</Link>
-        <Link href="/practice/settings/services" className="p-4 rounded-xl border border-default bg-surface hover:border-brand font-semibold text-text-primary">Service Master →</Link>
-        <Link href="/practice/settings/workflows" className="p-4 rounded-xl border border-default bg-surface hover:border-brand font-semibold text-text-primary">Workflow Templates →</Link>
-        <Link href="/practice/settings/engagement-templates" className="p-4 rounded-xl border border-default bg-surface hover:border-brand font-semibold text-text-primary">Engagement Templates →</Link>
-        <Link href="/practice/settings/templates" className="p-4 rounded-xl border border-default bg-surface hover:border-brand font-semibold text-text-primary">Reminder Rules →</Link>
+        <Link href="/practice/team" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Team &amp; Colleagues →</Link>
+        <Link href="/practice/settings/roles" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Permission &amp; Job Roles →</Link>
+        <Link href="/practice/settings/services" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Service Master →</Link>
+        <Link href="/practice/settings/workflows" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Workflow Templates →</Link>
+        <Link href="/practice/settings/custom-fields" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Custom Fields →</Link>
+        <Link href="/practice/settings/engagement-templates" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Engagement Letter Templates →</Link>
+        <Link href="/practice/settings/templates" className="p-4 rounded-xl border border-subtle bg-surface shadow-card hover:shadow-card-hover hover:border-brand transition-shadow font-semibold text-text-primary">Reminder Rules →</Link>
       </div>
     </div>
   );

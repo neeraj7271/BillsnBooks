@@ -27,7 +27,27 @@ interface JvEntryRow {
   narration?: string;
 }
 
+/** A posted voucher being edited (any type). */
+export interface EditableVoucher {
+  id: string;
+  voucherNumber: string;
+  voucherType: string;
+  voucherDate: string;
+  narration?: string | null;
+  branchId?: string;
+  entries: Array<{
+    ledgerId: string;
+    entryType: 'DEBIT' | 'CREDIT';
+    amount: number;
+    narration?: string | null;
+  }>;
+}
+
 interface NewJvDialogProps {
+  /** When set, the dialog amends this voucher instead of creating a new journal. */
+  editVoucher?: EditableVoucher | null;
+  /** Called with the replacement voucher's id after a successful amendment. */
+  onAmended?: (result: any) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   branches: Array<{ id: string; name: string }>;
@@ -38,6 +58,8 @@ interface NewJvDialogProps {
 }
 
 export function NewJvDialog({
+  editVoucher,
+  onAmended,
   open,
   onOpenChange,
   branches,
@@ -55,6 +77,33 @@ export function NewJvDialog({
     { entryType: 'DEBIT', ledgerId: '', amount: 0 },
     { entryType: 'CREDIT', ledgerId: '', amount: 0 },
   ]);
+
+  const isEdit = !!editVoucher;
+
+  // Load the voucher being edited (or reset to a blank journal) whenever the dialog opens.
+  useEffect(() => {
+    if (!open) return;
+    if (editVoucher) {
+      setJvDate(String(editVoucher.voucherDate).slice(0, 10));
+      setJvNarration(editVoucher.narration || '');
+      if (editVoucher.branchId) setJvBranchId(editVoucher.branchId);
+      setJvEntries(
+        editVoucher.entries.map((e) => ({
+          entryType: e.entryType,
+          ledgerId: e.ledgerId,
+          amount: Number(e.amount) || 0,
+          narration: e.narration || undefined,
+        })),
+      );
+    } else {
+      setJvDate(new Date().toISOString().split('T')[0]!);
+      setJvNarration('');
+      setJvEntries([
+        { entryType: 'DEBIT', ledgerId: '', amount: 0 },
+        { entryType: 'CREDIT', ledgerId: '', amount: 0 },
+      ]);
+    }
+  }, [open, editVoucher]);
 
   useEffect(() => {
     if (branches.length > 0 && !jvBranchId) {
@@ -106,25 +155,49 @@ export function NewJvDialog({
 
     setActionLoading(true);
     try {
+      const entries = jvEntries.map((e) => ({
+        ledgerId: e.ledgerId,
+        entryType: e.entryType,
+        amount: String(e.amount),
+        narration: e.narration,
+      }));
+
+      if (editVoucher) {
+        const result = await apiClient.amendVoucher(companyId, editVoucher.id, {
+          branchId: jvBranchId || undefined,
+          voucherDate: jvDate,
+          narration: jvNarration,
+          entries,
+        });
+        const imp = result?.impact;
+        const notes: string[] = [];
+        if (imp?.bankMatchesReleased) notes.push(`${imp.bankMatchesReleased} bank match(es) released for re-reconciliation`);
+        if (imp?.bankMatchesKept) notes.push(`${imp.bankMatchesKept} bank match(es) kept`);
+        if (imp?.tallyPostingsToResync) notes.push('Tally needs a re-sync');
+        toast.success(
+          `Voucher updated: #${result?.replacedVoucherNumber} reversed, replaced by #${result?.voucherNumber}.` +
+            (notes.length ? ` ${notes.join('; ')}.` : ''),
+        );
+        onOpenChange(false);
+        onAmended?.(result);
+        onSuccess();
+        return;
+      }
+
       await apiClient.createVoucher(companyId, {
         branchId: jvBranchId,
         financialYearId: jvFyId,
         voucherType: 'JOURNAL',
         voucherDate: jvDate,
         narration: jvNarration,
-        entries: jvEntries.map((e) => ({
-          ledgerId: e.ledgerId,
-          entryType: e.entryType,
-          amount: e.amount,
-          narration: e.narration,
-        })),
+        entries,
       });
 
       toast.success('Journal Voucher posted successfully with balanced double-entry invariance.');
       onOpenChange(false);
       onSuccess();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to post journal voucher');
+      toast.error(err instanceof Error ? err.message : isEdit ? 'Failed to update voucher' : 'Failed to post journal voucher');
     } finally {
       setActionLoading(false);
     }
@@ -134,9 +207,15 @@ export function NewJvDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>New Manual Journal Entry (JV)</DialogTitle>
+          <DialogTitle>
+            {isEdit
+              ? `Edit ${editVoucher!.voucherType.replace('_', ' ').toLowerCase()} voucher #${editVoucher!.voucherNumber}`
+              : 'New Manual Journal Entry (JV)'}
+          </DialogTitle>
           <DialogDescription className="text-xs">
-            Post adjustments, opening balances, or depreciation entries with zero-variance balance enforcement.
+            {isEdit
+              ? 'Posted vouchers are never overwritten. Saving reverses the original and posts the corrected voucher, so every report, ledger and bank match reflects the change.'
+              : 'Post adjustments, opening balances, or depreciation entries with zero-variance balance enforcement.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -159,13 +238,19 @@ export function NewJvDialog({
               />
             </FormField>
 
-            <FormField label="Financial Year" required>
-              <Select
-                value={jvFyId}
-                onValueChange={setJvFyId}
-                options={financialYears.map((fy) => ({ label: fy.name, value: fy.id }))}
-              />
-            </FormField>
+            {isEdit ? (
+              <FormField label="Voucher Type">
+                <Input value={editVoucher!.voucherType.replace('_', ' ')} disabled className="text-xs" />
+              </FormField>
+            ) : (
+              <FormField label="Financial Year" required>
+                <Select
+                  value={jvFyId}
+                  onValueChange={setJvFyId}
+                  options={financialYears.map((fy) => ({ label: fy.name, value: fy.id }))}
+                />
+              </FormField>
+            )}
           </div>
 
           {/* Entry Rows */}
@@ -185,7 +270,7 @@ export function NewJvDialog({
               </Button>
             </div>
 
-            <div className="border border-default rounded-xl overflow-hidden divide-y divide-subtle">
+            <div className="border border-subtle rounded-xl overflow-hidden divide-y divide-subtle">
               {jvEntries.map((row, idx) => (
                 <div key={idx} className="p-2.5 flex items-center gap-2 text-xs">
                   <div className="w-28 shrink-0">
@@ -247,7 +332,7 @@ export function NewJvDialog({
             </div>
 
             {/* Zero-Variance Mathematical Bar */}
-            <div className="p-3 rounded-xl bg-surface-sunken border border-default flex items-center justify-between text-xs font-mono">
+            <div className="p-3 rounded-xl bg-surface-sunken flex items-center justify-between text-xs font-mono">
               <div>
                 <span className="text-secondary">Total Debit: </span>
                 <span className="font-bold text-primary"><MoneyText amount={totalJvDebit} /></span>
@@ -280,6 +365,15 @@ export function NewJvDialog({
             />
           </FormField>
 
+          {isEdit && (
+            <div className="p-3 rounded-xl bg-status-warning-subtle text-[11px] text-status-warning-text">
+              <span className="font-bold">What happens on save:</span> voucher #{editVoucher!.voucherNumber} is marked
+              Reversed (its reversal is dated {String(editVoucher!.voucherDate).slice(0, 10)}), a new voucher is posted with
+              these lines, and linked imports and bank matches move to it. Bank matches are released if the bank or cash
+              amount changes.
+            </div>
+          )}
+
           <DialogFooter>
             <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
               Cancel
@@ -291,7 +385,7 @@ export function NewJvDialog({
               disabled={!isJvBalanced}
               loading={actionLoading}
             >
-              Post Journal Voucher
+              {isEdit ? 'Save Changes' : 'Post Journal Voucher'}
             </Button>
           </DialogFooter>
         </form>
