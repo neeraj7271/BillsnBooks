@@ -10,6 +10,8 @@ import {
   ArrowRight,
   Briefcase,
   Building,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { Button, Input, Card, Badge } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
@@ -20,6 +22,7 @@ export default function SignUpPage() {
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -73,7 +76,7 @@ export default function SignUpPage() {
           <Sparkles className="h-6 w-6" />
         </div>
         <div className="flex items-center justify-center gap-2">
-          <h1 className="text-h1 text-primary">Antigravity Books</h1>
+          <h1 className="text-h1 text-primary">BillsNBooks</h1>
           <Badge variant="brand" size="xs">Professional</Badge>
         </div>
         <p className="mt-2 text-body-sm text-secondary">
@@ -174,11 +177,21 @@ export default function SignUpPage() {
                 <Input
                   id="signup-pw"
                   required
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   placeholder="••••••••••••"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   leftAddon={<Lock className="h-4 w-4" />}
+                  rightAddon={
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="text-muted hover:text-primary transition-colors p-0.5 rounded focus:outline-none"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  }
                 />
               </div>
             </div>

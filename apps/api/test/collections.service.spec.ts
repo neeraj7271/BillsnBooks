@@ -159,7 +159,20 @@ describe('CollectionsService', () => {
         },
       ];
 
+      // computeReceivables: 1) invoice rows with their receivable ledger, 2) ledger balances.
+      const query = jest
+        .fn()
+        .mockResolvedValueOnce([
+          { invoiceId: 'inv-1', invoiceNumber: 'INV-00001', partyId: 'party-1', status: 'ISSUED', date: '2026-10-01', dueDate: '2026-10-15', amount: '25000.00', ledgerId: 'led-1' },
+          { invoiceId: 'inv-2', invoiceNumber: 'INV-00002', partyId: 'party-2', status: 'ISSUED', date: '2026-10-20', dueDate: '2026-11-05', amount: '50000.00', ledgerId: 'led-2' },
+        ])
+        .mockResolvedValueOnce([
+          { ledgerId: 'led-1', opening: '0', net: '10000.00' }, // part-paid: 15,000 received
+          { ledgerId: 'led-2', opening: '0', net: '50000.00' },
+        ]);
+
       const mockQr = {
+        query,
         manager: {
           createQueryBuilder: jest.fn().mockReturnValue({
             leftJoinAndSelect: jest.fn().mockReturnThis(),
@@ -178,7 +191,43 @@ describe('CollectionsService', () => {
       expect(ageing).toHaveLength(2);
       expect(ageing[0].promiseStatus).toBe('BROKEN');
       expect(ageing[0].promiseToPayNotes).toBe('Cheque promised by 25th');
+      expect(ageing[0].outstandingAmount).toBe('10000.00');
+      expect(ageing[0].overdueDays).toBe(16);
       expect(ageing[1].promiseStatus).toBe('UPCOMING');
+      expect(ageing[1].outstandingAmount).toBe('50000.00');
+      expect(ageing[1].overdueDays).toBe(0);
+    });
+
+    it('drops invoices fully settled through the ledger and keeps the newest unpaid ones (FIFO)', async () => {
+      const query = jest
+        .fn()
+        .mockResolvedValueOnce([
+          { invoiceId: 'a', invoiceNumber: 'A', partyId: 'p', status: 'ISSUED', date: '2026-08-01', dueDate: '2026-08-01', amount: '1000', ledgerId: 'L' },
+          { invoiceId: 'b', invoiceNumber: 'B', partyId: 'p', status: 'ISSUED', date: '2026-09-01', dueDate: '2026-09-01', amount: '1000', ledgerId: 'L' },
+          { invoiceId: 'c', invoiceNumber: 'C', partyId: 'p', status: 'PAID', date: '2026-09-15', dueDate: '2026-09-15', amount: '500', ledgerId: 'L' },
+        ])
+        .mockResolvedValueOnce([{ ledgerId: 'L', opening: '0', net: '1200' }]);
+      const mockQr = {
+        query,
+        manager: {
+          createQueryBuilder: jest.fn().mockReturnValue({
+            leftJoinAndSelect: jest.fn().mockReturnThis(),
+            where: jest.fn().mockReturnThis(),
+            andWhere: jest.fn().mockReturnThis(),
+            getMany: jest.fn().mockResolvedValue([
+              { id: 'a', invoiceNumber: 'A', partyId: 'p', party: { name: 'P' } },
+              { id: 'b', invoiceNumber: 'B', partyId: 'p', party: { name: 'P' } },
+            ]),
+          }),
+        },
+      };
+      mockUow.executeInTransaction.mockImplementation((cb) => cb(mockQr));
+
+      const summary = await service.getArAgeingSummary('t', 'c', '2026-10-31');
+      expect(summary.totalOutstanding).toBe('1200.00');
+      // Newest invoice B (1000) is fully open, oldest A carries the remaining 200.
+      expect(summary.days31To60).toBe('1000.00');
+      expect(summary.days90Plus).toBe('200.00'); // A was due 1 Aug: 91 days overdue
     });
   });
 });

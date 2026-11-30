@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { Card, CardContent, Button, Badge, Input, FormField, Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@platform/ui';
+import { Card, CardContent, Button, Badge, Input, FormField, Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, EmptyState } from '@platform/ui';
 import { ShieldAlert, Plus, X, AlertTriangle } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
 
@@ -83,7 +83,7 @@ export default function NoticesInboxPage() {
         </Button>
       </div>
 
-      <div className="flex flex-wrap gap-3 rounded-2xl border border-default bg-surface p-3">
+      <div className="flex flex-wrap gap-3 rounded-xl border border-subtle bg-surface p-3 shadow-card">
         <select value={authFilter} onChange={(e) => setAuthFilter(e.target.value)} className="rounded-xl border border-default bg-surface px-3 py-1.5 text-xs text-text-primary">
           <option value="">All Authorities</option>
           <option value="GST">GST</option>
@@ -106,7 +106,12 @@ export default function NoticesInboxPage() {
           {loading ? (
             <div className="text-xs text-text-muted py-6 text-center">Loading notices...</div>
           ) : notices.length === 0 ? (
-            <div className="text-xs text-text-muted py-6 text-center">No notices logged yet.</div>
+            <EmptyState
+              icon={<ShieldAlert className="h-6 w-6 text-muted" />}
+              title="No statutory notices logged yet"
+              description="Track GST, Income Tax, TDS, and ROC notices with response deadlines and reply notes."
+              action={{ label: 'Log Notice', onClick: () => setCreateOpen(true) }}
+            />
           ) : (
             notices.map((n) => (
               <div
@@ -115,8 +120,8 @@ export default function NoticesInboxPage() {
                   setSelected(n);
                   setResponseNotes(n.responseNotes || '');
                 }}
-                className={`cursor-pointer flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border ${
-                  n.isOverdue ? 'border-status-danger bg-status-danger-subtle/20' : 'border-default bg-surface-muted'
+                className={`cursor-pointer flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl transition ${
+                  n.isOverdue ? 'border border-status-danger bg-status-danger-subtle/20' : 'bg-surface-sunken hover:bg-surface-sunken/80'
                 }`}
               >
                 <div>

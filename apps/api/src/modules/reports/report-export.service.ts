@@ -182,7 +182,7 @@ export class ReportExportService {
     branding: CompanyBrandingContext,
   ): Promise<Buffer> {
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'Antigravity Books';
+    workbook.creator = 'BillsnBooks';
     workbook.created = new Date();
 
     const sheet = workbook.addWorksheet('Customer-Wise Sales');
@@ -329,7 +329,7 @@ export class ReportExportService {
     branding: CompanyBrandingContext,
   ): Promise<Buffer> {
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'Antigravity Books';
+    workbook.creator = 'BillsnBooks';
     workbook.created = new Date();
 
     const sheet = workbook.addWorksheet('Item-Wise Sales');
@@ -477,7 +477,7 @@ export class ReportExportService {
     rawTotals?: (string | number)[],
   ): Promise<Buffer> {
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'Antigravity Books';
+    workbook.creator = 'BillsnBooks';
     workbook.created = new Date();
 
     const cleanTitle = title.substring(0, 30).replace(/[:\/?*\[\]]/g, '');

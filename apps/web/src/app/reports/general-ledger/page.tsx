@@ -6,6 +6,7 @@ import {
   FileText,
   Calendar,
   AlertCircle,
+  Download,
 } from 'lucide-react';
 import {
   Select,
@@ -22,6 +23,7 @@ import {
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { BackButton } from '@/components/back-button';
+import { downloadReportExport } from '@/lib/report-export';
 
 function GeneralLedgerContent() {
   const searchParams = useSearchParams();
@@ -34,7 +36,12 @@ function GeneralLedgerContent() {
   const [report, setReport] = useState<any | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [fromDate, setFromDate] = useState<string>('2024-04-01');
+  // Default to the start of the current Indian financial year (1 April).
+  const [fromDate, setFromDate] = useState<string>(() => {
+    const now = new Date();
+    const fyYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    return `${fyYear}-04-01`;
+  });
   const [toDate, setToDate] = useState<string>(new Date().toISOString().split('T')[0]!);
 
   useEffect(() => {
@@ -130,6 +137,37 @@ function GeneralLedgerContent() {
             }}
             size="sm"
           />
+
+          <button
+            type="button"
+            disabled={!selectedLedgerId}
+            onClick={() =>
+              downloadReportExport(activeCompanyId, 'GENERAL_LEDGER', 'xlsx', {
+                fromDate,
+                toDate,
+                ledgerId: selectedLedgerId,
+                fileBase: 'Ledger_Statement',
+              }).catch((e) => setError(e.message))
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-default bg-surface px-3 py-1.5 text-xs font-semibold text-secondary hover:bg-row-hover disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" /> Excel
+          </button>
+          <button
+            type="button"
+            disabled={!selectedLedgerId}
+            onClick={() =>
+              downloadReportExport(activeCompanyId, 'GENERAL_LEDGER', 'pdf', {
+                fromDate,
+                toDate,
+                ledgerId: selectedLedgerId,
+                fileBase: 'Ledger_Statement',
+              }).catch((e) => setError(e.message))
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-default bg-surface px-3 py-1.5 text-xs font-semibold text-secondary hover:bg-row-hover disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" /> PDF
+          </button>
         </div>
       </div>
 

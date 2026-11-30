@@ -90,6 +90,8 @@ export class AuthService {
         dto.tenantName?.trim() ||
         (dto.accountType === 'CA'
           ? `${dto.firstName} ${dto.lastName} & Associates`
+          : dto.accountType === 'BUSINESS'
+          ? `${dto.firstName} ${dto.lastName}'s Business`
           : `${dto.firstName} ${dto.lastName}'s Workspace`);
 
       let resolvedSlug = dto.tenantSlug?.toLowerCase().trim();
@@ -114,6 +116,7 @@ export class AuthService {
       tenant.name = resolvedTenantName;
       tenant.slug = resolvedSlug;
       tenant.plan = 'PRO';
+      tenant.practiceMode = dto.accountType === 'BUSINESS' ? 'BUSINESS' : 'FIRM';
       await queryRunner.manager.save(tenant);
 
       // Bind RLS tenant context before inserting/updating the user row
@@ -131,7 +134,7 @@ export class AuthService {
       user.passwordHash = passwordHash;
       user.firstName = dto.firstName;
       user.lastName = dto.lastName;
-      user.role = UserRole.FIRM_PARTNER;  // tenant owner, NOT platform SUPER_ADMIN
+      user.role = dto.accountType === 'ACCOUNTANT' ? UserRole.STAFF_ACCOUNTANT : UserRole.FIRM_PARTNER;
       user.isActive = true;
       await queryRunner.manager.save(user);
 

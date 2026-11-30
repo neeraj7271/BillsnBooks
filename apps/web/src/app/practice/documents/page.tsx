@@ -238,12 +238,12 @@ function ClientDocumentsPortalContent() {
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-black tracking-tight text-primary">
-              Client Document Vault & Requests
+              Document Requests
             </h1>
             <Badge variant="brand" size="sm">Client Portal</Badge>
           </div>
           <p className="mt-1 text-sm text-secondary">
-            Real encrypted document vault with folder hierarchy, versioning, inline preview, and client requests.
+            Request bank statements, purchase bills, and statutory records from clients, or switch to the Client Vault tab.
           </p>
         </div>
 
@@ -308,7 +308,7 @@ function ClientDocumentsPortalContent() {
           onPageSizeChange={setPageSize}
           storageKey="practice_documents"
           emptyTitle="No document requests"
-          emptyDescription="Request bank statements, purchase bills, or certificates from clients."
+          emptyDescription="Request bank statements, purchase bills, or statutory records from clients to start tracking submissions."
           emptyAction={{ label: 'Request Document', onClick: () => setOpenRequestModal(true) }}
         />
       ) : (
@@ -336,7 +336,7 @@ function ClientDocumentsPortalContent() {
           {selectedVaultClientId ? (
             <DocumentVaultView clientId={selectedVaultClientId} />
           ) : (
-            <div className="p-8 rounded-2xl border border-default bg-surface text-center text-xs text-muted">
+            <div className="p-8 rounded-xl border border-subtle bg-surface shadow-card text-center text-xs text-muted">
               Create a practice client first to open their document vault.
             </div>
           )}

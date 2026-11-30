@@ -21,7 +21,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'Antigravity Books | Enterprise Accounting Operations Platform',
+  title: 'BillsNBooks | Enterprise Accounting Operations Platform',
   description: 'Authoritative Double-Entry Accounting, Statutory GST Rules & Tally Bridge',
 };
 

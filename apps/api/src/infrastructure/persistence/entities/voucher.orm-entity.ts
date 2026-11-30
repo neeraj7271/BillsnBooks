@@ -88,6 +88,10 @@ export class VoucherOrmEntity {
   @Column({ name: 'reversal_of_id', type: 'uuid', nullable: true })
   reversalOfId?: string | null;
 
+  /** Set on the replacement voucher posted by an amendment; points at the voucher it supersedes. */
+  @Column({ name: 'amended_from_id', type: 'uuid', nullable: true })
+  amendedFromId?: string | null;
+
   @Column({ type: 'text', nullable: true })
   narration?: string | null;
 

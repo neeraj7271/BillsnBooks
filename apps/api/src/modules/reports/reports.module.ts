@@ -1,3 +1,4 @@
+import { BankingModule } from '../banking/banking.module';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ReportsController } from './reports.controller';
@@ -15,6 +16,7 @@ import { ReportShareOrmEntity } from '../../infrastructure/persistence/entities/
 
 @Module({
   imports: [
+    BankingModule,
     TypeOrmModule.forFeature([
       LedgerOrmEntity,
       LedgerGroupOrmEntity,

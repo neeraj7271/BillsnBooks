@@ -110,13 +110,13 @@ export default function PayablesSuitePage() {
     setLoading(true);
     try {
       if (activeTab === 'summary' || activeTab === 'advances' || activeTab === 'receipts' || activeTab === 'non-purchase') {
-        const res = await apiClient.getPayablesSummary(activeCompanyId, fromDate, toDate);
+        const res = await apiClient.getPayablesSummary(activeCompanyId, fromDate, toDate, activeTab);
         setData(res);
       } else if (activeTab === 'ageing-tally' || activeTab === 'ageing-fifo') {
         const res = await apiClient.getPayablesAgeing(activeCompanyId, toDate);
         setData(res);
       } else {
-        const res = await apiClient.getLedgerHygiene(activeCompanyId, activeTab);
+        const res = await apiClient.getLedgerHygiene(activeCompanyId, activeTab, fromDate, toDate);
         setData(res);
       }
     } catch (err) {
@@ -181,7 +181,7 @@ export default function PayablesSuitePage() {
       case 'ageing-tally':
       case 'ageing-fifo':
         return {
-          remarks: 'Aging classification based on invoice due dates.',
+          remarks: 'Vendor balances aged bill-wise: payments settle the oldest bills first (FIFO), by bill date.',
           action: 'Schedule payments prioritizing MSME overdue suppliers under 45-day rule.',
         };
       case 'advances':
@@ -206,7 +206,7 @@ export default function PayablesSuitePage() {
         };
       case 'same-balance':
         return {
-          remarks: 'Ledgers showing stagnant opening and closing balances across period.',
+          remarks: 'Ledgers carrying a balance with no entries during the period.',
           action: 'Audit unmoving creditor accounts for unresolved commercial disputes.',
         };
       case 'unused':
@@ -493,11 +493,11 @@ export default function PayablesSuitePage() {
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <span className="font-bold text-brand-text shrink-0">Remarks :</span>
-            <span className="text-primary">{banner.remarks}</span>
+            <span className="text-primary">{data?.remarks || banner.remarks}</span>
           </div>
           <div className="flex items-center gap-2">
             <span className="font-bold text-brand-text shrink-0">Action :</span>
-            <span className="text-secondary">{banner.action}</span>
+            <span className="text-secondary">{data?.actionGuidance || banner.action}</span>
           </div>
         </div>
 
@@ -571,7 +571,7 @@ export default function PayablesSuitePage() {
                   </th>
                   <th className="py-2 px-3 text-right">Credit(Purchase) Amount</th>
                   <th className="py-2 px-3 text-right">Closing Balance</th>
-                  <th className="py-2 px-3 text-right font-bold text-status-danger-text">Net Due (₹)</th>
+                  <th className="py-2 px-3 text-right font-bold text-status-danger-text">{activeTab === 'advances' ? 'Advance Paid (₹)' : 'Net Due (₹)'}</th>
                 </tr>
               ) : activeTab.startsWith('ageing') ? (
                 <tr>

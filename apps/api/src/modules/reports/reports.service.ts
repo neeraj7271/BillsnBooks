@@ -41,6 +41,31 @@ import {
   PayablesAgeingRow,
   LedgerHygieneRow,
 } from '@platform/shared-types';
+import {
+  aggregateByLedger,
+  bookedSql,
+  classifyLedger,
+  computeReceivables,
+  daysBetween,
+  emptyBuckets,
+  addToBucket,
+  allocateOutstandingFifo,
+  fyStartOf,
+  groupByVoucher,
+  issuedTaxInvoiceSql,
+  LedgerKind,
+  LedgerLite,
+  loadGroupIndex,
+  loadLedgers,
+  loadPartiesByLedger,
+  loadPostedLines,
+  netByLedger,
+  openingAsDebit,
+  PostedLine,
+  r2,
+  soleParty,
+  todayIso,
+} from './report-helpers';
 
 export interface TrialBalanceRow {
   ledgerId: string;
@@ -55,6 +80,7 @@ export interface TrialBalanceRow {
   periodCredit: number;
   closingDebit: number;
   closingCredit: number;
+  affectsGrossProfit?: boolean;
 }
 
 export interface TrialBalanceReport {
@@ -67,6 +93,8 @@ export interface TrialBalanceReport {
   totalPeriodCredit: number;
   totalClosingDebit: number;
   totalClosingCredit: number;
+  totalDebit?: number;
+  totalCredit?: number;
   netDifference: number;
   isBalanced: boolean;
   rows: TrialBalanceRow[];
@@ -85,22 +113,22 @@ export class ReportsService {
     tenantId: string,
     companyId: string,
   ): Promise<{ company: CompanyOrmEntity; actualTenantId: string }> {
-    // SECURITY: resolve the company strictly within the caller's tenant. We must
-    // never match a company by id alone, nor rebind the RLS tenant context to a
-    // company's own tenant - doing so was a cross-tenant IDOR allowing any user
-    // to read another tenant's books by passing their companyId.
+    // SECURITY: `tenantId` is always trusted input - the authenticated user's
+    // tenant, or the tenant stored on a verified share token. Bind the RLS
+    // context to it first (public share downloads have no request-scoped
+    // tenant), then resolve the company strictly within that tenant. Never
+    // match a company by id alone or rebind RLS to the company's own tenant
+    // (that was a cross-tenant IDOR).
+    try {
+      await qr.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
+    } catch {
+      // ignore if RLS/set_config not available in this environment
+    }
     const company = await qr.manager.findOne(CompanyOrmEntity, {
       where: { id: companyId, tenantId },
     });
     if (!company) {
       throw new NotFoundException(`Company '${companyId}' not found for this tenant.`);
-    }
-
-    // Reassert the RLS context with the AUTHENTICATED tenant (never the company's).
-    try {
-      await qr.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
-    } catch {
-      // ignore if RLS/set_config not available in this environment
     }
 
     return { company, actualTenantId: tenantId };
@@ -113,187 +141,93 @@ export class ReportsService {
     fromDate?: string,
   ): Promise<TrialBalanceReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
-      // 1. Fetch all active ledgers with their parent groups
-      const ledgers = await qr.manager
-        .getRepository(LedgerOrmEntity)
-        .createQueryBuilder('ledger')
-        .leftJoinAndSelect('ledger.group', 'group')
-        .where('ledger.tenant_id = :tenantId', { tenantId })
-        .andWhere('ledger.company_id = :companyId', { companyId })
-        .andWhere('ledger.is_active = true')
-        .orderBy('group.nature', 'ASC')
-        .addOrderBy('ledger.name', 'ASC')
-        .getMany();
+      await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const groups = await loadGroupIndex(qr, tenantId, companyId);
+      const ledgers = (await loadLedgers(qr, tenantId, companyId)).sort((a, b) => a.name.localeCompare(b.name));
+      const movement = await aggregateByLedger(qr, tenantId, companyId, { from: fromDate, to: asOfDate });
 
-      // 2. Fetch all posted journal entries up to asOfDate
-      const qb = qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('entry')
-        .innerJoin('entry.voucher', 'voucher')
-        .where('entry.tenant_id = :tenantId', { tenantId })
-        .andWhere('voucher.company_id = :companyId', { companyId })
-        .andWhere("voucher.status = 'POSTED'")
-        .andWhere('voucher.voucher_date <= :asOfDate', { asOfDate });
-
-      const entries = await qb
-        .select([
-          'entry.ledgerId',
-          'entry.entryType',
-          'entry.amount',
-          'voucher.voucherDate',
-        ])
-        .getRawMany();
-
-      // Aggregate by ledger
-      const mapLedgerActivity = new Map<
-        string,
-        {
-          preDebit: number;
-          preCredit: number;
-          periodDebit: number;
-          periodCredit: number;
-        }
-      >();
-
-      for (const e of entries) {
-        const lId = e.entry_ledger_id;
-        const amount = Number(e.entry_amount) || 0;
-        const vDate = e.voucher_voucher_date;
-        const isDebit = e.entry_entry_type === 'DEBIT';
-
-        if (!mapLedgerActivity.has(lId)) {
-          mapLedgerActivity.set(lId, { preDebit: 0, preCredit: 0, periodDebit: 0, periodCredit: 0 });
-        }
-        const act = mapLedgerActivity.get(lId)!;
-
-        if (fromDate && vDate < fromDate) {
-          if (isDebit) act.preDebit += amount;
-          else act.preCredit += amount;
-        } else {
-          if (isDebit) act.periodDebit += amount;
-          else act.periodCredit += amount;
-        }
-      }
-
-      let totalOpeningDebit = 0;
-      let totalOpeningCredit = 0;
-      let totalPeriodDebit = 0;
-      let totalPeriodCredit = 0;
-      let totalClosingDebit = 0;
-      let totalClosingCredit = 0;
+      let totalOpeningDebit = new Decimal(0);
+      let totalOpeningCredit = new Decimal(0);
+      let totalPeriodDebit = new Decimal(0);
+      let totalPeriodCredit = new Decimal(0);
+      let totalClosingDebit = new Decimal(0);
+      let totalClosingCredit = new Decimal(0);
 
       const rows: TrialBalanceRow[] = [];
       const groupsSummary: TrialBalanceReport['groupsSummary'] = {};
 
       for (const l of ledgers) {
-        const act = mapLedgerActivity.get(l.id) || { preDebit: 0, preCredit: 0, periodDebit: 0, periodCredit: 0 };
-        const baseOpening = Number(l.openingBalance) || 0;
-        const nature = (l.group?.nature || 'ASSET') as AccountNature;
+        const kind = classifyLedger(l, groups);
+        const mv = movement.get(l.id) || { preDr: 0, preCr: 0, dr: 0, cr: 0 };
+        // Debit-positive opening = stored opening (nature sign) + movement before fromDate.
+        const openingNet = new Decimal(openingAsDebit(l, kind)).plus(mv.preDr).minus(mv.preCr);
+        const closingNet = openingNet.plus(mv.dr).minus(mv.cr);
 
-        // Opening calculation
-        let openingDebit = 0;
-        let openingCredit = 0;
-        if (nature === 'ASSET' || nature === 'EXPENSE') {
-          const netPre = baseOpening + act.preDebit - act.preCredit;
-          if (netPre >= 0) openingDebit = netPre;
-          else openingCredit = Math.abs(netPre);
-        } else {
-          const netPre = baseOpening + act.preCredit - act.preDebit;
-          if (netPre >= 0) openingCredit = netPre;
-          else openingDebit = Math.abs(netPre);
-        }
+        const openingDebit = openingNet.gt(0) ? openingNet : new Decimal(0);
+        const openingCredit = openingNet.lt(0) ? openingNet.abs() : new Decimal(0);
+        const closingDebit = closingNet.gt(0) ? closingNet : new Decimal(0);
+        const closingCredit = closingNet.lt(0) ? closingNet.abs() : new Decimal(0);
 
-        // Closing calculation
-        const netCumulativeDebit = openingDebit + act.periodDebit;
-        const netCumulativeCredit = openingCredit + act.periodCredit;
-
-        let closingDebit = 0;
-        let closingCredit = 0;
-
-        if (netCumulativeDebit >= netCumulativeCredit) {
-          closingDebit = new Decimal(netCumulativeDebit).minus(netCumulativeCredit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-        } else {
-          closingCredit = new Decimal(netCumulativeCredit).minus(netCumulativeDebit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-        }
-
-        // Filter out zero-activity ledgers if opening, period, and closing are all zero
-        if (openingDebit === 0 && openingCredit === 0 && act.periodDebit === 0 && act.periodCredit === 0 && closingDebit === 0 && closingCredit === 0) {
-          // Still show core bank/sales/tax ledgers or ledgers with non-zero opening
-          if (!l.isBankOrCash && !l.code.includes('SALES') && !l.code.includes('GST')) {
-            continue;
-          }
-        }
-
-        const rOpeningDebit = new Decimal(openingDebit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-        const rOpeningCredit = new Decimal(openingCredit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-        const rPeriodDebit = new Decimal(act.periodDebit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-        const rPeriodCredit = new Decimal(act.periodCredit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-
-        const exactClosingDr = netCumulativeDebit >= netCumulativeCredit ? new Decimal(netCumulativeDebit).minus(netCumulativeCredit) : new Decimal(0);
-        const exactClosingCr = netCumulativeCredit > netCumulativeDebit ? new Decimal(netCumulativeCredit).minus(netCumulativeDebit) : new Decimal(0);
+        const isZero = openingNet.isZero() && mv.dr === 0 && mv.cr === 0;
+        if (isZero && !(l.isBankOrCash && l.isActive)) continue;
+        if (!l.isActive && isZero) continue;
 
         rows.push({
           ledgerId: l.id,
           ledgerCode: l.code,
           ledgerName: l.name,
           groupId: l.groupId,
-          groupName: l.group?.name || 'Unassigned',
-          nature,
-          openingDebit: rOpeningDebit,
-          openingCredit: rOpeningCredit,
-          periodDebit: rPeriodDebit,
-          periodCredit: rPeriodCredit,
-          closingDebit,
-          closingCredit,
-          _exactClosingDebit: exactClosingDr.toNumber(),
-          _exactClosingCredit: exactClosingCr.toNumber(),
-          _exactPeriodDebit: act.periodDebit,
-          _exactPeriodCredit: act.periodCredit,
+          groupName: kind.groupName,
+          nature: kind.nature as AccountNature,
+          openingDebit: r2(openingDebit),
+          openingCredit: r2(openingCredit),
+          periodDebit: r2(mv.dr),
+          periodCredit: r2(mv.cr),
+          closingDebit: r2(closingDebit),
+          closingCredit: r2(closingCredit),
+          affectsGrossProfit: kind.isDirect,
+          _exactClosingDebit: closingDebit.toNumber(),
+          _exactClosingCredit: closingCredit.toNumber(),
+          _exactPeriodDebit: mv.dr,
+          _exactPeriodCredit: mv.cr,
         } as any);
 
-        totalOpeningDebit += openingDebit;
-        totalOpeningCredit += openingCredit;
-        totalPeriodDebit += act.periodDebit;
-        totalPeriodCredit += act.periodCredit;
-        totalClosingDebit += exactClosingDr.toNumber();
-        totalClosingCredit += exactClosingCr.toNumber();
+        totalOpeningDebit = totalOpeningDebit.plus(openingDebit);
+        totalOpeningCredit = totalOpeningCredit.plus(openingCredit);
+        totalPeriodDebit = totalPeriodDebit.plus(mv.dr);
+        totalPeriodCredit = totalPeriodCredit.plus(mv.cr);
+        totalClosingDebit = totalClosingDebit.plus(closingDebit);
+        totalClosingCredit = totalClosingCredit.plus(closingCredit);
 
-        // Group rollup
-        const gName = l.group?.name || 'General';
+        const gName = kind.groupName;
         if (!groupsSummary[gName]) {
-          groupsSummary[gName] = { groupName: gName, nature, totalDebit: 0, totalCredit: 0 };
+          groupsSummary[gName] = { groupName: gName, nature: kind.nature as AccountNature, totalDebit: 0, totalCredit: 0 };
         }
-        groupsSummary[gName].totalDebit += closingDebit;
-        groupsSummary[gName].totalCredit += closingCredit;
+        groupsSummary[gName].totalDebit = r2(new Decimal(groupsSummary[gName].totalDebit).plus(closingDebit));
+        groupsSummary[gName].totalCredit = r2(new Decimal(groupsSummary[gName].totalCredit).plus(closingCredit));
       }
 
-      totalOpeningDebit = new Decimal(totalOpeningDebit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-      totalOpeningCredit = new Decimal(totalOpeningCredit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-      totalPeriodDebit = new Decimal(totalPeriodDebit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-      totalPeriodCredit = new Decimal(totalPeriodCredit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-      totalClosingDebit = new Decimal(totalClosingDebit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-      totalClosingCredit = new Decimal(totalClosingCredit).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
+      rows.sort((a, b) => a.nature.localeCompare(b.nature) || a.ledgerName.localeCompare(b.ledgerName));
 
-      const netDifference = new Decimal(totalClosingDebit).minus(totalClosingCredit).abs().toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
-      const isBalanced = netDifference === 0;
-
+      const netDifference = r2(totalClosingDebit.minus(totalClosingCredit).abs());
       return {
         companyId,
         asOfDate,
         fromDate,
-        totalOpeningDebit,
-        totalOpeningCredit,
-        totalPeriodDebit,
-        totalPeriodCredit,
-        totalClosingDebit,
-        totalClosingCredit,
+        totalOpeningDebit: r2(totalOpeningDebit),
+        totalOpeningCredit: r2(totalOpeningCredit),
+        totalPeriodDebit: r2(totalPeriodDebit),
+        totalPeriodCredit: r2(totalPeriodCredit),
+        totalClosingDebit: r2(totalClosingDebit),
+        totalClosingCredit: r2(totalClosingCredit),
+        // Aliases read by the Trial Balance page (closing columns).
+        totalDebit: r2(totalClosingDebit),
+        totalCredit: r2(totalClosingCredit),
         netDifference,
-        isBalanced,
+        isBalanced: netDifference === 0,
         rows,
         groupsSummary,
-      };
+      } as TrialBalanceReport;
     });
   }
 
@@ -305,86 +239,60 @@ export class ReportsService {
     toDate: string,
   ): Promise<any> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      if (!ledgerId) throw new BadRequestException('ledgerId is required.');
       const ledger = await qr.manager.findOne(LedgerOrmEntity, {
-        where: [
-          { id: ledgerId, tenantId, companyId },
-          { id: ledgerId, companyId },
-        ],
-        relations: ['group'],
+        where: { id: ledgerId, tenantId, companyId },
       });
-
       if (!ledger) {
         throw new NotFoundException(`Ledger ${ledgerId} not found.`);
       }
+      const groups = await loadGroupIndex(qr, tenantId, companyId);
+      const lite: LedgerLite = {
+        id: ledger.id,
+        code: ledger.code,
+        name: ledger.name,
+        groupId: ledger.groupId,
+        openingBalance: Number(ledger.openingBalance) || 0,
+        isBankOrCash: ledger.isBankOrCash,
+        gstTaxType: ledger.gstTaxType,
+        isActive: ledger.isActive,
+      };
+      const kind = classifyLedger(lite, groups);
+      // Running balance is shown in the ledger's natural direction (Dr for assets/expenses, Cr otherwise).
+      const isDebitNature = kind.nature === 'ASSET' || kind.nature === 'EXPENSE';
+      const sign = isDebitNature ? 1 : -1;
 
-      // Calculate Opening Balance prior to fromDate
-      const preEntries = await qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('je')
-        .innerJoin('je.voucher', 'v')
-        .where('je.tenant_id = :tenantId', { tenantId })
-        .andWhere('je.ledger_id = :ledgerId', { ledgerId })
-        .andWhere("v.status = 'POSTED'")
-        .andWhere('v.voucher_date < :fromDate', { fromDate })
-        .select(['je.entryType', 'je.amount'])
-        .getRawMany();
+      const pre = await loadPostedLines(qr, tenantId, companyId, { ledgerIds: [ledgerId], before: fromDate });
+      let runningDr = new Decimal(openingAsDebit(lite, kind));
+      for (const e of pre) runningDr = e.isDebit ? runningDr.plus(e.amount) : runningDr.minus(e.amount);
+      const openingBalance = runningDr.times(sign);
 
-      let preDebit = 0;
-      let preCredit = 0;
-      for (const e of preEntries) {
-        if (e.je_entry_type === 'DEBIT') preDebit += Number(e.je_amount);
-        else preCredit += Number(e.je_amount);
-      }
-
-      const baseOpening = Number(ledger.openingBalance) || 0;
-      const isDebitNature = ledger.group?.nature === 'ASSET' || ledger.group?.nature === 'EXPENSE';
-      let runningBalance = isDebitNature
-        ? baseOpening + preDebit - preCredit
-        : baseOpening + preCredit - preDebit;
-
-      const openingBalance = runningBalance;
-
-      // Fetch entries in period
-      const periodEntries = await qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('je')
-        .innerJoinAndSelect('je.voucher', 'v')
-        .where('je.tenant_id = :tenantId', { tenantId })
-        .andWhere('je.ledger_id = :ledgerId', { ledgerId })
-        .andWhere("v.status = 'POSTED'")
-        .andWhere('v.voucher_date >= :fromDate', { fromDate })
-        .andWhere('v.voucher_date <= :toDate', { toDate })
-        .orderBy('v.voucher_date', 'ASC')
-        .addOrderBy('v.created_at', 'ASC')
-        .getMany();
-
-      let totalPeriodDebit = 0;
-      let totalPeriodCredit = 0;
-
-      const lines = periodEntries.map((je) => {
-        const debit = je.entryType === 'DEBIT' ? Number(je.amount) : 0;
-        const credit = je.entryType === 'CREDIT' ? Number(je.amount) : 0;
-
-        totalPeriodDebit += debit;
-        totalPeriodCredit += credit;
-
-        if (isDebitNature) {
-          runningBalance += debit - credit;
+      const period = await loadPostedLines(qr, tenantId, companyId, { ledgerIds: [ledgerId], from: fromDate, to: toDate });
+      let totalDebit = new Decimal(0);
+      let totalCredit = new Decimal(0);
+      const lines = period.map((e) => {
+        if (e.isDebit) {
+          totalDebit = totalDebit.plus(e.amount);
+          runningDr = runningDr.plus(e.amount);
         } else {
-          runningBalance += credit - debit;
+          totalCredit = totalCredit.plus(e.amount);
+          runningDr = runningDr.minus(e.amount);
         }
-
         return {
-          id: je.id,
-          date: je.voucher?.voucherDate,
-          voucherNumber: je.voucher?.voucherNumber,
-          voucherType: je.voucher?.voucherType,
-          narration: je.voucher?.narration || je.narration,
-          debit: Math.round(debit * 100) / 100,
-          credit: Math.round(credit * 100) / 100,
-          runningBalance: Math.round(runningBalance * 100) / 100,
+          id: e.entryId,
+          voucherId: e.voucherId,
+          date: e.date,
+          voucherDate: e.date,
+          voucherNumber: e.voucherNumber,
+          voucherType: e.voucherType,
+          narration: e.narration,
+          particulars: e.narration,
+          entryType: e.isDebit ? 'DEBIT' : 'CREDIT',
+          amount: r2(e.amount),
+          debit: e.isDebit ? r2(e.amount) : 0,
+          credit: e.isDebit ? 0 : r2(e.amount),
+          runningBalance: r2(runningDr.times(sign)),
         };
       });
 
@@ -394,20 +302,27 @@ export class ReportsService {
           code: ledger.code,
           name: ledger.name,
           currency: ledger.currency,
-          groupName: ledger.group?.name,
-          nature: ledger.group?.nature,
+          groupName: kind.groupName,
+          nature: kind.nature,
         },
         fromDate,
         toDate,
-        openingBalance: Math.round(openingBalance * 100) / 100,
-        totalDebit: Math.round(totalPeriodDebit * 100) / 100,
-        totalCredit: Math.round(totalPeriodCredit * 100) / 100,
-        closingBalance: Math.round(runningBalance * 100) / 100,
+        balanceSide: isDebitNature ? 'DR' : 'CR',
+        openingBalance: r2(openingBalance),
+        totalDebit: r2(totalDebit),
+        totalCredit: r2(totalCredit),
+        closingBalance: r2(runningDr.times(sign)),
         lines,
+        entries: lines,
       };
     });
   }
 
+  /**
+   * Statement of Profit & Loss for a period.
+   * Trading section = ledgers whose group affects gross profit (Sales/Purchase
+   * Accounts, Direct Incomes/Expenses); everything else is below gross profit.
+   */
   async getProfitAndLoss(
     tenantId: string,
     companyId: string,
@@ -415,44 +330,55 @@ export class ReportsService {
     toDate: string,
   ): Promise<any> {
     const tb = await this.getTrialBalance(tenantId, companyId, toDate, fromDate);
+    return this.buildProfitAndLoss(tb, fromDate, toDate);
+  }
 
-    let revenueDec = new Decimal(0);
-    let directExpDec = new Decimal(0);
-    let indirectExpDec = new Decimal(0);
-
+  private buildProfitAndLoss(tb: TrialBalanceReport, fromDate: string, toDate: string) {
     const incomeRows = tb.rows.filter((r) => r.nature === 'INCOME');
     const expenseRows = tb.rows.filter((r) => r.nature === 'EXPENSE');
 
-    for (const r of incomeRows) {
-      revenueDec = revenueDec.plus(r.periodCredit).minus(r.periodDebit);
+    let tradingIncome = new Decimal(0);
+    let otherIncome = new Decimal(0);
+    let directExp = new Decimal(0);
+    let indirectExp = new Decimal(0);
+    const incomes: any[] = [];
+    const expenses: any[] = [];
+
+    for (const r of incomeRows as any[]) {
+      const amt = new Decimal(r._exactPeriodCredit ?? r.periodCredit).minus(r._exactPeriodDebit ?? r.periodDebit);
+      if (r.affectsGrossProfit) tradingIncome = tradingIncome.plus(amt);
+      else otherIncome = otherIncome.plus(amt);
+      if (!amt.isZero()) incomes.push({ ledgerName: r.ledgerName, groupName: r.groupName, isDirect: !!r.affectsGrossProfit, amount: r2(amt) });
+    }
+    for (const r of expenseRows as any[]) {
+      const amt = new Decimal(r._exactPeriodDebit ?? r.periodDebit).minus(r._exactPeriodCredit ?? r.periodCredit);
+      if (r.affectsGrossProfit) directExp = directExp.plus(amt);
+      else indirectExp = indirectExp.plus(amt);
+      if (!amt.isZero()) expenses.push({ ledgerName: r.ledgerName, groupName: r.groupName, isDirect: !!r.affectsGrossProfit, amount: r2(amt) });
     }
 
-    for (const r of expenseRows) {
-      const expAmount = new Decimal(r.periodDebit).minus(r.periodCredit);
-      if (r.groupName.toLowerCase().includes('direct') || r.ledgerName.toLowerCase().includes('cost')) {
-        directExpDec = directExpDec.plus(expAmount);
-      } else {
-        indirectExpDec = indirectExpDec.plus(expAmount);
-      }
-    }
-
-    const totalRevenue = revenueDec.toDecimalPlaces(2).toNumber();
-    const totalDirectExpenses = directExpDec.toDecimalPlaces(2).toNumber();
-    const totalIndirectExpenses = indirectExpDec.toDecimalPlaces(2).toNumber();
-
-    const grossProfit = revenueDec.minus(directExpDec).toDecimalPlaces(2).toNumber();
-    const netProfit = revenueDec.minus(directExpDec).minus(indirectExpDec).toDecimalPlaces(2).toNumber();
+    const grossProfit = tradingIncome.minus(directExp);
+    const netProfit = grossProfit.plus(otherIncome).minus(indirectExp);
+    const totalIncome = tradingIncome.plus(otherIncome);
+    const totalExpense = directExp.plus(indirectExp);
 
     return {
       fromDate,
       toDate,
-      totalRevenue,
-      totalDirectExpenses,
-      grossProfit,
-      totalIndirectExpenses,
-      netProfit,
+      totalRevenue: r2(totalIncome),
+      totalTradingIncome: r2(tradingIncome),
+      totalOtherIncome: r2(otherIncome),
+      totalDirectExpenses: r2(directExp),
+      grossProfit: r2(grossProfit),
+      totalIndirectExpenses: r2(indirectExp),
+      netProfit: r2(netProfit),
+      _exactNetProfit: netProfit.toNumber(),
+      totalIncome: r2(totalIncome),
+      totalExpense: r2(totalExpense),
       incomeRows,
       expenseRows,
+      incomes,
+      expenses,
     };
   }
 
@@ -461,74 +387,73 @@ export class ReportsService {
     companyId: string,
     asOfDate: string,
   ): Promise<any> {
-    const tb = await this.getTrialBalance(tenantId, companyId, asOfDate);
-
-    // Current-year P&L is computed from the financial year that CONTAINS asOfDate
-    // (Indian FY starts 1 April) - never a hard-coded date.
+    // Cumulative closing balances as at asOfDate, split at the start of the FY
+    // that contains asOfDate (Indian FY starts 1 April) so the current year's
+    // profit can be shown separately from profit brought forward.
     const fyStart = this.deriveFinancialYearStart(asOfDate);
-    const pnl = await this.getProfitAndLoss(tenantId, companyId, fyStart, asOfDate);
+    const tb = await this.getTrialBalance(tenantId, companyId, asOfDate, fyStart);
+    const pnl = this.buildProfitAndLoss(tb, fyStart, asOfDate);
 
-    // Use unrounded ledger nets to avoid 1-paise sum-of-rounded drift across tax/round-off ledgers
+    const net = (r: any, creditPositive: boolean) => {
+      const d = new Decimal(r._exactClosingDebit ?? r.closingDebit).minus(r._exactClosingCredit ?? r.closingCredit);
+      return creditPositive ? d.negated() : d;
+    };
+
     const assetRows = tb.rows.filter((r) => r.nature === 'ASSET');
     const liabilityRows = tb.rows.filter((r) => r.nature === 'LIABILITY');
     const equityRows = tb.rows.filter((r) => r.nature === 'EQUITY');
-    const incomeRows = tb.rows.filter((r) => r.nature === 'INCOME');
-    const expenseRows = tb.rows.filter((r) => r.nature === 'EXPENSE');
 
     let totalAssets = new Decimal(0);
     let totalLiabilities = new Decimal(0);
     let totalEquity = new Decimal(0);
-    let exactNetProfit = new Decimal(0);
-
-    for (const r of assetRows as any[]) {
-      totalAssets = totalAssets.plus(r._exactClosingDebit ?? r.closingDebit).minus(r._exactClosingCredit ?? r.closingCredit);
-    }
-    for (const r of liabilityRows as any[]) {
-      totalLiabilities = totalLiabilities.plus(r._exactClosingCredit ?? r.closingCredit).minus(r._exactClosingDebit ?? r.closingDebit);
-    }
-    for (const r of equityRows as any[]) {
-      totalEquity = totalEquity.plus(r._exactClosingCredit ?? r.closingCredit).minus(r._exactClosingDebit ?? r.closingDebit);
-    }
-    for (const r of incomeRows as any[]) {
-      exactNetProfit = exactNetProfit.plus(r._exactClosingCredit ?? r.closingCredit).minus(r._exactClosingDebit ?? r.closingDebit);
-    }
-    for (const r of expenseRows as any[]) {
-      exactNetProfit = exactNetProfit.minus(r._exactClosingDebit ?? r.closingDebit).plus(r._exactClosingCredit ?? r.closingCredit);
+    let cumulativeProfit = new Decimal(0);
+    for (const r of assetRows) totalAssets = totalAssets.plus(net(r, false));
+    for (const r of liabilityRows) totalLiabilities = totalLiabilities.plus(net(r, true));
+    for (const r of equityRows) totalEquity = totalEquity.plus(net(r, true));
+    for (const r of tb.rows) {
+      if (r.nature === 'INCOME' || r.nature === 'EXPENSE') cumulativeProfit = cumulativeProfit.plus(net(r, true));
     }
 
-    const netProfit = new Decimal(pnl.netProfit || 0);
-    const totalLiabilitiesAndEquity = totalLiabilities.plus(totalEquity).plus(exactNetProfit);
+    const currentYearProfit = new Decimal(pnl._exactNetProfit);
+    // Income/expense of earlier years not yet transferred to reserves.
+    const profitBroughtForward = cumulativeProfit.minus(currentYearProfit);
+    const totalLiabilitiesAndEquity = totalLiabilities.plus(totalEquity).plus(cumulativeProfit);
+
     const roundedAssets = totalAssets.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const roundedLAndE = totalLiabilitiesAndEquity.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const variance = roundedAssets.minus(roundedLAndE).abs();
-    const isBalanced = variance.isZero();
+
+    const toLines = (rows: any[], creditPositive: boolean) =>
+      rows.map((r) => ({ ledgerName: r.ledgerName, groupName: r.groupName, amount: r2(net(r, creditPositive)) }));
+    const equity = toLines(equityRows, true);
+    if (!profitBroughtForward.isZero()) {
+      equity.push({ ledgerName: 'Profit & Loss b/f (earlier years)', groupName: 'Reserves & Surplus', amount: r2(profitBroughtForward) });
+    }
+    equity.push({ ledgerName: 'Profit / (Loss) for the current year', groupName: 'Reserves & Surplus', amount: r2(currentYearProfit) });
 
     return {
       asOfDate,
       financialYearStart: fyStart,
       totalAssets: roundedAssets.toNumber(),
-      totalLiabilities: totalLiabilities.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-      totalEquity: totalEquity.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-      netProfitCurrentYear: netProfit.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+      totalLiabilities: r2(totalLiabilities),
+      totalEquity: r2(totalEquity),
+      profitBroughtForward: r2(profitBroughtForward),
+      netProfitCurrentYear: r2(currentYearProfit),
       totalLiabilitiesAndEquity: roundedLAndE.toNumber(),
       variance: variance.toNumber(),
-      isBalanced,
+      isBalanced: variance.isZero(),
       assetRows,
       liabilityRows,
       equityRows,
+      assets: toLines(assetRows, false),
+      liabilities: toLines(liabilityRows, true),
+      equity,
     };
   }
 
-  /**
-   * Returns the ISO start date (YYYY-MM-DD) of the Indian financial year that
-   * contains the given date. FY runs 1 April -> 31 March.
-   */
+  /** ISO start date of the Indian financial year (1 April) containing the date. */
   private deriveFinancialYearStart(asOfDate: string): string {
-    const d = new Date(asOfDate);
-    const year = d.getUTCFullYear();
-    const month = d.getUTCMonth(); // 0 = Jan
-    const startYear = month >= 3 ? year : year - 1; // Apr (index 3) onwards
-    return `${startYear}-04-01`;
+    return fyStartOf(asOfDate);
   }
 
   // ==========================================
@@ -648,9 +573,9 @@ export class ReportsService {
     },
     {
       reportKey: 'PURCHASES_ITEM',
-      title: 'Purchases Item-Wise',
+      title: 'Purchases Ledger-Wise',
       category: 'Purchases & Expenses',
-      description: 'Procurement velocity, average buy rate, HSN/SAC breakout, and input tax credits.',
+      description: 'Purchases and purchase returns by purchase ledger, with apportioned input tax.',
       displayOrder: 13,
       defaultPeriod: 'THIS_MONTH',
       href: '/reports/expenses?tab=item',
@@ -712,22 +637,22 @@ export class ReportsService {
       href: '/reports/cash-bank-audit?tab=cash-expenses',
     },
     {
-      reportKey: 'CASH_PAYMENTS_OVER_10K',
+      reportKey: 'CASH_PAYMENTS_ABOVE_10K',
       title: 'Cash Payments > ₹10,000 (Sec 40A(3))',
       category: 'Cash & Bank Audit',
       description: 'Income Tax disallowance risk: cash payments exceeding ₹10,000 per person per day.',
       displayOrder: 20,
       defaultPeriod: 'THIS_FY',
-      href: '/reports/cash-bank-audit?tab=cash-over-10k',
+      href: '/reports/cash-bank-audit?tab=payments-above-10k',
     },
     {
-      reportKey: 'CASH_RECEIPTS_OVER_2L',
+      reportKey: 'CASH_RECEIPTS_ABOVE_2LAKH',
       title: 'Cash Receipts ≥ ₹2,00,000 (Sec 269ST)',
       category: 'Cash & Bank Audit',
       description: 'Severe 100% tax penalty violation: accepting cash of ₹2,00,000 or more.',
       displayOrder: 21,
       defaultPeriod: 'THIS_FY',
-      href: '/reports/cash-bank-audit?tab=cash-over-2l',
+      href: '/reports/cash-bank-audit?tab=receipts-above-2lakh',
     },
 
     // --- Vendor Payables & Master Hygiene ---
@@ -747,7 +672,7 @@ export class ReportsService {
       description: 'Creditor liability ageing across 0-30, 31-60, 61-90, 90+ day credit terms.',
       displayOrder: 23,
       defaultPeriod: 'THIS_MONTH',
-      href: '/reports/payables?tab=ageing',
+      href: '/reports/payables?tab=ageing-fifo',
     },
     {
       reportKey: 'ADVANCE_TO_VENDORS',
@@ -786,13 +711,13 @@ export class ReportsService {
       href: '/reports/payables?tab=squared-off',
     },
     {
-      reportKey: 'LEDGERS_STAGNANT',
-      title: 'Ledgers - Stagnant (No Movement)',
+      reportKey: 'LEDGERS_SAME_BALANCE',
+      title: 'Ledgers - Same Balance (No Movement)',
       category: 'Master Data Hygiene',
       description: 'Accounts with static balances and zero transactions throughout the period.',
       displayOrder: 28,
       defaultPeriod: 'THIS_FY',
-      href: '/reports/payables?tab=stagnant',
+      href: '/reports/payables?tab=same-balance',
     },
   ];
 
@@ -808,10 +733,7 @@ export class ReportsService {
       const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
       tenantId = actualTenantId;
       const favorites = await qr.manager.find(UserFavoriteReportOrmEntity, {
-        where: [
-          { tenantId, companyId, userId },
-          { companyId, userId },
-        ],
+        where: { tenantId, companyId, userId },
       });
 
       const favSet = new Set(favorites.map((f) => f.reportKey));
@@ -843,10 +765,7 @@ export class ReportsService {
       const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
       tenantId = actualTenantId;
       const existing = await qr.manager.findOne(UserFavoriteReportOrmEntity, {
-        where: [
-          { tenantId, companyId, userId, reportKey },
-          { companyId, userId, reportKey },
-        ],
+        where: { tenantId, companyId, userId, reportKey },
       });
 
       if (existing) {
@@ -878,7 +797,7 @@ export class ReportsService {
       const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
       tenantId = actualTenantId;
       const branch = await qr.manager.findOne(BranchOrmEntity, {
-        where: [{ companyId, tenantId }, { companyId }],
+        where: { companyId, tenantId },
       });
 
       let logoDataUri: string | undefined;
@@ -911,6 +830,59 @@ export class ReportsService {
     });
   }
 
+  /** Bank accounts of the company (for the BRS export). */
+  async listBankAccounts(tenantId: string, companyId: string): Promise<Array<{ id: string; bankName: string }>> {
+    return this.uow.executeInTransaction(async (qr: QueryRunner) => {
+      await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      return qr.query(`SELECT id, bank_name AS "bankName" FROM bank_accounts WHERE tenant_id = $1 AND company_id = $2 ORDER BY bank_name`, [
+        tenantId,
+        companyId,
+      ]);
+    });
+  }
+
+  /**
+   * Customer-wise receivables ageing as at a date, aged by days past due.
+   * Same basis as the Collections ageing screen (ledger-derived outstanding).
+   */
+  async getReceivablesAgeingByParty(tenantId: string, companyId: string, asOf: string) {
+    return this.uow.executeInTransaction(async (qr: QueryRunner) => {
+      await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const open = (await computeReceivables(qr, tenantId, companyId, asOf)).filter((r) => r.outstanding > 0.005);
+      const parties: any[] = open.length
+        ? await qr.query(`SELECT id, name, gstin FROM parties WHERE tenant_id = $1 AND id = ANY($2::uuid[])`, [tenantId, [...new Set(open.map((o) => o.partyId))]])
+        : [];
+      const info = new Map(parties.map((p) => [p.id, p]));
+      const map = new Map<string, any>();
+      for (const r of open) {
+        const e =
+          map.get(r.partyId) ||
+          { partyId: r.partyId, partyName: info.get(r.partyId)?.name || 'Unknown', gstin: info.get(r.partyId)?.gstin, invoicesCount: 0, totalDue: 0, ...emptyBuckets() };
+        const overdue = Math.max(0, daysBetween(r.dueDate, asOf));
+        addToBucket(e, overdue, r.outstanding);
+        e.totalDue += r.outstanding;
+        e.invoicesCount++;
+        map.set(r.partyId, e);
+      }
+      return [...map.values()]
+        .map((e) => ({
+          ...e,
+          totalDue: r2(e.totalDue),
+          current0To30: r2(e.current_0_30),
+          days31To60: r2(e.bracket_31_60),
+          days61To90: r2(e.bracket_61_90),
+          days90Plus: r2(e.bracket_90_plus),
+        }))
+        .sort((a, b) => b.totalDue - a.totalDue);
+    });
+  }
+
+  // =========================================================================
+  // --- SALES SUITE ---
+  // Only issued tax invoices count (no drafts, pending approvals, proformas or
+  // delivery challans). Outstanding comes from the customer ledger (FIFO).
+  // =========================================================================
+
   /**
    * Generate Customer-Wise Sales Summary Report
    */
@@ -921,8 +893,9 @@ export class ReportsService {
     toDate?: string,
   ): Promise<CustomerSalesReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
 
       const qb = qr.manager
         .getRepository(InvoiceOrmEntity)
@@ -930,113 +903,110 @@ export class ReportsService {
         .leftJoinAndSelect('inv.party', 'party')
         .where('inv.tenant_id = :tenantId', { tenantId })
         .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere('inv.status != :cancelled', { cancelled: InvoiceStatus.CANCELLED });
-
-      if (fromDate) {
-        qb.andWhere('inv.invoice_date >= :fromDate', { fromDate });
-      }
-      if (toDate) {
-        qb.andWhere('inv.invoice_date <= :toDate', { toDate });
-      }
-
+        .andWhere(issuedTaxInvoiceSql('inv'))
+        .andWhere('inv.invoice_date >= :from', { from })
+        .andWhere('inv.invoice_date <= :to', { to });
       const invoices = await qb.getMany();
 
-      // Aggregate by Party
-      const partyMap = new Map<string, CustomerSalesRow>();
+      // Outstanding per invoice as at the report end date.
+      const receivables = await computeReceivables(qr, tenantId, companyId, to);
+      const outstandingById = new Map(receivables.map((r) => [r.invoiceId, r.outstanding]));
 
+      // Credit notes (sales returns / allowances) booked to each customer ledger.
+      const partiesByLedger = await loadPartiesByLedger(qr, tenantId, companyId);
+      const creditNoteLines = await loadPostedLines(qr, tenantId, companyId, { from, to, voucherTypes: ['CREDIT_NOTE'] });
+      const creditNotesByParty = new Map<string, number>();
+      for (const l of creditNoteLines) {
+        if (l.isDebit) continue;
+        const p = soleParty(partiesByLedger, l.ledgerId);
+        if (p) creditNotesByParty.set(p.id, (creditNotesByParty.get(p.id) || 0) + l.amount);
+      }
+
+      const partyMap = new Map<string, CustomerSalesRow & { _cn: number }>();
       for (const inv of invoices) {
         const partyId = inv.partyId || 'unregistered';
-        const partyName = inv.party?.name || 'Walk-in / Cash Customer';
-        const gstin = inv.party?.gstin;
-        const stateCode = inv.party?.billingStateCode || '27';
-
-        const taxable = Number(inv.subtotalAmount || 0);
-        const cgst = Number(inv.cgstAmount || 0);
-        const sgst = Number(inv.sgstAmount || 0);
-        const igst = Number(inv.igstAmount || 0);
-        const total = Number(inv.totalAmount || 0);
-        const paid = inv.status === InvoiceStatus.PAID ? total : 0;
-        const balance = total - paid;
-
         if (!partyMap.has(partyId)) {
           partyMap.set(partyId, {
             partyId,
-            partyName,
+            partyName: inv.party?.name || inv.partyNameSnapshot || 'Walk-in / Cash Customer',
             partyCode: inv.party?.partyCode || undefined,
-            gstin,
-            stateCode,
+            gstin: inv.party?.gstin || inv.partyGstinSnapshot || undefined,
+            stateCode: inv.placeOfSupplyStateCode || inv.party?.billingStateCode || undefined,
             invoiceCount: 0,
             taxableAmount: 0,
             cgstAmount: 0,
             sgstAmount: 0,
             igstAmount: 0,
+            cessAmount: 0,
             totalTax: 0,
             totalAmount: 0,
+            creditNoteAmount: 0,
+            netSales: 0,
             paidAmount: 0,
             outstandingBalance: 0,
-          });
+            _cn: 0,
+          } as any);
         }
-
-        const entry = partyMap.get(partyId)!;
-        entry.invoiceCount++;
-        entry.taxableAmount += taxable;
-        entry.cgstAmount += cgst;
-        entry.sgstAmount += sgst;
-        entry.igstAmount += igst;
-        entry.totalTax += cgst + sgst + igst;
-        entry.totalAmount += total;
-        entry.paidAmount += paid;
-        entry.outstandingBalance += balance;
+        const e = partyMap.get(partyId)!;
+        const total = Number(inv.totalAmount || 0);
+        const cgst = Number(inv.cgstAmount || 0);
+        const sgst = Number(inv.sgstAmount || 0);
+        const igst = Number(inv.igstAmount || 0);
+        const cess = Number(inv.cessAmount || 0);
+        const outstanding = outstandingById.get(inv.id) ?? (inv.status === InvoiceStatus.PAID ? 0 : total);
+        e.invoiceCount++;
+        e.taxableAmount += Number(inv.subtotalAmount || 0);
+        e.cgstAmount += cgst;
+        e.sgstAmount += sgst;
+        e.igstAmount += igst;
+        (e as any).cessAmount += cess;
+        e.totalTax += cgst + sgst + igst + cess;
+        e.totalAmount += total;
+        e.outstandingBalance += outstanding;
+        e.paidAmount += total - outstanding;
+      }
+      for (const [partyId, cn] of creditNotesByParty) {
+        const e = partyMap.get(partyId);
+        if (e) (e as any).creditNoteAmount += cn;
       }
 
-      const rows = Array.from(partyMap.values()).map((r) => ({
+      const rows = Array.from(partyMap.values()).map(({ _cn, ...r }: any) => ({
         ...r,
-        taxableAmount: Math.round(r.taxableAmount * 100) / 100,
-        cgstAmount: Math.round(r.cgstAmount * 100) / 100,
-        sgstAmount: Math.round(r.sgstAmount * 100) / 100,
-        igstAmount: Math.round(r.igstAmount * 100) / 100,
-        totalTax: Math.round(r.totalTax * 100) / 100,
-        totalAmount: Math.round(r.totalAmount * 100) / 100,
-        paidAmount: Math.round(r.paidAmount * 100) / 100,
-        outstandingBalance: Math.round(r.outstandingBalance * 100) / 100,
+        taxableAmount: r2(r.taxableAmount),
+        cgstAmount: r2(r.cgstAmount),
+        sgstAmount: r2(r.sgstAmount),
+        igstAmount: r2(r.igstAmount),
+        cessAmount: r2(r.cessAmount),
+        totalTax: r2(r.totalTax),
+        totalAmount: r2(r.totalAmount),
+        creditNoteAmount: r2(r.creditNoteAmount),
+        netSales: r2(r.totalAmount - r.creditNoteAmount),
+        paidAmount: r2(r.paidAmount),
+        outstandingBalance: r2(r.outstandingBalance),
       }));
-
-      // Sort by total sales descending
       rows.sort((a, b) => b.totalAmount - a.totalAmount);
 
-      let totalTaxable = 0;
-      let totalCgst = 0;
-      let totalSgst = 0;
-      let totalIgst = 0;
-      let totalSales = 0;
-      let totalOutstanding = 0;
-
-      for (const r of rows) {
-        totalTaxable += r.taxableAmount;
-        totalCgst += r.cgstAmount;
-        totalSgst += r.sgstAmount;
-        totalIgst += r.igstAmount;
-        totalSales += r.totalAmount;
-        totalOutstanding += r.outstandingBalance;
-      }
-
+      const sum = (k: string) => r2(rows.reduce((s, r: any) => s.plus(r[k] || 0), new Decimal(0)));
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of Financial Year',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
         totalInvoices: invoices.length,
-        totalTaxable: Math.round(totalTaxable * 100) / 100,
-        totalCgst: Math.round(totalCgst * 100) / 100,
-        totalSgst: Math.round(totalSgst * 100) / 100,
-        totalIgst: Math.round(totalIgst * 100) / 100,
-        totalTax: Math.round((totalCgst + totalSgst + totalIgst) * 100) / 100,
-        totalSales: Math.round(totalSales * 100) / 100,
-        totalOutstanding: Math.round(totalOutstanding * 100) / 100,
+        totalTaxable: sum('taxableAmount'),
+        totalCgst: sum('cgstAmount'),
+        totalSgst: sum('sgstAmount'),
+        totalIgst: sum('igstAmount'),
+        totalCess: sum('cessAmount'),
+        totalTax: sum('totalTax'),
+        totalSales: sum('totalAmount'),
+        totalCreditNotes: sum('creditNoteAmount'),
+        netSales: sum('netSales'),
+        totalOutstanding: sum('outstandingBalance'),
         rows,
-      };
+      } as CustomerSalesReport;
     });
   }
 
@@ -1050,50 +1020,35 @@ export class ReportsService {
     toDate?: string,
   ): Promise<ItemSalesReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
 
-      const qb = qr.manager
+      const invoiceItems = await qr.manager
         .getRepository(InvoiceItemOrmEntity)
         .createQueryBuilder('item')
         .innerJoinAndSelect('item.invoice', 'inv')
         .leftJoinAndSelect('item.item', 'product')
         .where('inv.tenant_id = :tenantId', { tenantId })
         .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere('inv.status != :cancelled', { cancelled: InvoiceStatus.CANCELLED });
+        .andWhere(issuedTaxInvoiceSql('inv'))
+        .andWhere('inv.invoice_date >= :from', { from })
+        .andWhere('inv.invoice_date <= :to', { to })
+        .getMany();
 
-      if (fromDate) {
-        qb.andWhere('inv.invoice_date >= :fromDate', { fromDate });
-      }
-      if (toDate) {
-        qb.andWhere('inv.invoice_date <= :toDate', { toDate });
-      }
-
-      const invoiceItems = await qb.getMany();
       const itemMap = new Map<string, ItemSalesRow>();
-
       for (const line of invoiceItems) {
-        const itemId = line.itemId || line.description || 'unmapped';
-        const itemName = line.item?.name || line.description || 'Custom Item';
-        const itemCode = line.item?.itemCode;
-        const hsnSacCode = line.hsnSacCode || line.item?.hsnSacCode;
-        const uom = line.uom || line.item?.uom || 'NOS';
-
-        const qty = Number(line.quantity || 1);
-        const taxable = Number(line.taxableAmount || 0);
-        const cgst = Number(line.cgstAmount || 0);
-        const sgst = Number(line.sgstAmount || 0);
-        const igst = Number(line.igstAmount || 0);
-        const total = Number(line.totalAmount || 0);
-        const taxRate = Number(line.gstRatePercent || 18);
-
-        if (!itemMap.has(itemId)) {
-          itemMap.set(itemId, {
-            itemId,
-            itemName,
-            itemCode,
-            hsnSacCode,
-            uom,
+        // The same product sold at two GST rates is shown as two rows.
+        const taxRate = Number(line.gstRatePercent ?? 0) || 0;
+        const baseKey = line.itemId || line.description || 'unmapped';
+        const key = `${baseKey}|${taxRate}`;
+        if (!itemMap.has(key)) {
+          itemMap.set(key, {
+            itemId: line.itemId || baseKey,
+            itemName: line.item?.name || line.description || 'Custom Item',
+            itemCode: line.item?.itemCode,
+            hsnSacCode: line.hsnSacCode || line.item?.hsnSacCode,
+            uom: line.uom || line.item?.uom || 'NOS',
             quantitySold: 0,
             avgSellingPrice: 0,
             taxableAmount: 0,
@@ -1105,59 +1060,47 @@ export class ReportsService {
             totalAmount: 0,
           });
         }
-
-        const entry = itemMap.get(itemId)!;
-        entry.quantitySold += qty;
-        entry.taxableAmount += taxable;
-        entry.cgstAmount += cgst;
-        entry.sgstAmount += sgst;
-        entry.igstAmount += igst;
-        entry.totalTax += cgst + sgst + igst;
-        entry.totalAmount += total;
+        const e = itemMap.get(key)!;
+        const cgst = Number(line.cgstAmount || 0);
+        const sgst = Number(line.sgstAmount || 0);
+        const igst = Number(line.igstAmount || 0);
+        const cess = Number(line.cessAmount || 0);
+        e.quantitySold += Number(line.quantity || 0);
+        e.taxableAmount += Number(line.taxableAmount || 0);
+        e.cgstAmount += cgst;
+        e.sgstAmount += sgst;
+        e.igstAmount += igst;
+        e.totalTax += cgst + sgst + igst + cess;
+        e.totalAmount += Number(line.totalAmount || 0);
       }
 
-      const rawEntries = Array.from(itemMap.values());
-      const rows = rawEntries.map((r) => ({
+      const raw = Array.from(itemMap.values());
+      const rows = raw.map((r) => ({
         ...r,
-        quantitySold: new Decimal(r.quantitySold).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        avgSellingPrice:
-          r.quantitySold > 0
-            ? new Decimal(r.taxableAmount).div(r.quantitySold).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
-            : 0,
-        taxableAmount: new Decimal(r.taxableAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        cgstAmount: new Decimal(r.cgstAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        sgstAmount: new Decimal(r.sgstAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        igstAmount: new Decimal(r.igstAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        totalTax: new Decimal(r.totalTax).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        totalAmount: new Decimal(r.totalAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+        quantitySold: r2(r.quantitySold),
+        avgSellingPrice: r.quantitySold > 0 ? r2(new Decimal(r.taxableAmount).div(r.quantitySold)) : 0,
+        taxableAmount: r2(r.taxableAmount),
+        cgstAmount: r2(r.cgstAmount),
+        sgstAmount: r2(r.sgstAmount),
+        igstAmount: r2(r.igstAmount),
+        totalTax: r2(r.totalTax),
+        totalAmount: r2(r.totalAmount),
       }));
-
       rows.sort((a, b) => b.totalAmount - a.totalAmount);
 
-      let totalQuantityDec = new Decimal(0);
-      let totalTaxableDec = new Decimal(0);
-      let totalTaxDec = new Decimal(0);
-      let totalSalesDec = new Decimal(0);
-
-      for (const r of rawEntries) {
-        totalQuantityDec = totalQuantityDec.plus(r.quantitySold);
-        totalTaxableDec = totalTaxableDec.plus(r.taxableAmount);
-        totalTaxDec = totalTaxDec.plus(r.totalTax);
-        totalSalesDec = totalSalesDec.plus(r.totalAmount);
-      }
-
+      const total = (k: keyof ItemSalesRow) => r2(raw.reduce((s, r) => s.plus(Number(r[k]) || 0), new Decimal(0)));
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of Financial Year',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
         totalItemsSold: rows.length,
-        totalQuantity: totalQuantityDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        totalTaxable: totalTaxableDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        totalTax: totalTaxDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
-        totalSales: totalSalesDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+        totalQuantity: total('quantitySold'),
+        totalTaxable: total('taxableAmount'),
+        totalTax: total('totalTax'),
+        totalSales: total('totalAmount'),
         rows,
       };
     });
@@ -1165,7 +1108,58 @@ export class ReportsService {
 
   // =========================================================================
   // --- PURCHASES & EXPENSES SUITE ---
+  // Expense ledgers = groups of EXPENSE nature, excluding Purchase Accounts
+  // (purchases have their own register). Amounts are net: a credit to an
+  // expense ledger (refund, reversal, reclassification) reduces it.
   // =========================================================================
+
+  private async loadExpenseContext(qr: QueryRunner, tenantId: string, companyId: string, from: string, to: string) {
+    const groups = await loadGroupIndex(qr, tenantId, companyId);
+    const ledgers = await loadLedgers(qr, tenantId, companyId);
+    const kinds = new Map(ledgers.map((l) => [l.id, classifyLedger(l, groups)]));
+    const byId = new Map(ledgers.map((l) => [l.id, l]));
+    const expenseIds = ledgers.filter((l) => kinds.get(l.id)!.isExpense && !kinds.get(l.id)!.isPurchase).map((l) => l.id);
+    const lines = await loadPostedLines(qr, tenantId, companyId, { from, to, ledgerIds: expenseIds });
+    const signed = (l: PostedLine) => (l.isDebit ? l.amount : -l.amount);
+    return { groups, ledgers, kinds, byId, lines, signed };
+  }
+
+  /**
+   * Who was paid for each expense voucher: the credit legs on party, cash or
+   * bank ledgers (tax/TDS legs are ignored), weighted by their amounts.
+   */
+  private async resolvePayees(
+    qr: QueryRunner,
+    tenantId: string,
+    companyId: string,
+    voucherIds: string[],
+    ctx: { kinds: Map<string, LedgerKind>; byId: Map<string, LedgerLite> },
+  ): Promise<Map<string, Array<{ key: string; name: string; isVendor: boolean; weight: number }>>> {
+    const partiesByLedger = await loadPartiesByLedger(qr, tenantId, companyId);
+    const all = await loadPostedLines(qr, tenantId, companyId, { voucherIds: [...new Set(voucherIds)] });
+    const result = new Map<string, Array<{ key: string; name: string; isVendor: boolean; weight: number }>>();
+    for (const [voucherId, legs] of groupByVoucher(all)) {
+      const credits = legs.filter((l) => !l.isDebit);
+      const pick = (pred: (k: LedgerKind) => boolean) => credits.filter((l) => pred(ctx.kinds.get(l.ledgerId)!));
+      let chosen = pick((k) => k.isCreditor || k.isDebtor);
+      let vendor = chosen.length > 0;
+      if (!chosen.length) chosen = pick((k) => k.isCash || k.isBank);
+      if (!chosen.length) chosen = pick((k) => !k.isTax && !k.isExpense);
+      const total = chosen.reduce((s, l) => s + l.amount, 0) || 1;
+      result.set(
+        voucherId,
+        chosen.map((l) => {
+          const k = ctx.kinds.get(l.ledgerId)!;
+          const party = soleParty(partiesByLedger, l.ledgerId);
+          const ledgerName = ctx.byId.get(l.ledgerId)?.name || 'Unknown';
+          const name = party?.name || (k.isCash || k.isBank ? `Paid directly (${ledgerName})` : ledgerName);
+          return { key: party?.id || l.ledgerId, name, isVendor: vendor, weight: l.amount / total };
+        }),
+      );
+      vendor = false;
+    }
+    return result;
+  }
 
   async getExpensesMonthlyReport(
     tenantId: string,
@@ -1174,98 +1168,51 @@ export class ReportsService {
     toDate?: string,
   ): Promise<ExpensesMonthlyReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const { kinds, lines, signed } = await this.loadExpenseContext(qr, tenantId, companyId, from, to);
 
-      const qb = qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('je')
-        .innerJoinAndSelect('je.voucher', 'v')
-        .innerJoinAndSelect('je.ledger', 'ledger')
-        .leftJoinAndSelect('ledger.group', 'grp')
-        .where('je.tenant_id = :tenantId', { tenantId })
-        .andWhere('v.company_id = :companyId', { companyId })
-        .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-        .andWhere('je.entry_type = :debit', { debit: 'DEBIT' })
-        .andWhere(
-          "(grp.nature = 'EXPENSE' OR grp.name ILIKE '%Expense%' OR ledger.name ILIKE '%Expense%')",
-        );
-
-      if (fromDate) qb.andWhere('v.voucher_date >= :fromDate', { fromDate });
-      if (toDate) qb.andWhere('v.voucher_date <= :toDate', { toDate });
-
-      const entries = await qb.getMany();
-
-      const monthMap = new Map<
-        string,
-        {
-          month: string;
-          voucherCount: number;
-          direct: number;
-          indirect: number;
-          total: number;
-        }
-      >();
-
-      for (const je of entries) {
-        const d = je.voucher?.voucherDate || '2026-04-01';
-        const ym = d.substring(0, 7); // "YYYY-MM"
-        const amt = Number(je.amount) || 0;
-        const isDirect = (je.ledger?.group?.name || '').toLowerCase().includes('direct');
-
-        if (!monthMap.has(ym)) {
-          monthMap.set(ym, {
-            month: ym,
-            voucherCount: 0,
-            direct: 0,
-            indirect: 0,
-            total: 0,
-          });
-        }
-
-        const mObj = monthMap.get(ym)!;
-        mObj.voucherCount += 1;
-        if (isDirect) {
-          mObj.direct += amt;
-        } else {
-          mObj.indirect += amt;
-        }
-        mObj.total += amt;
+      const monthMap = new Map<string, { vouchers: Set<string>; direct: number; indirect: number }>();
+      for (const l of lines) {
+        const ym = l.date.substring(0, 7);
+        const m = monthMap.get(ym) || { vouchers: new Set<string>(), direct: 0, indirect: 0 };
+        m.vouchers.add(l.voucherId);
+        if (kinds.get(l.ledgerId)!.isDirect) m.direct += signed(l);
+        else m.indirect += signed(l);
+        monthMap.set(ym, m);
       }
 
-      const sortedMonths = Array.from(monthMap.keys()).sort();
-      let prevTotal = 0;
-      let grandTotal = 0;
-
-      const rows: ExpensesMonthlyRow[] = sortedMonths.map((ym) => {
-        const item = monthMap.get(ym)!;
-        let variation: number | undefined = undefined;
-        if (prevTotal > 0) {
-          variation = Math.round(((item.total - prevTotal) / prevTotal) * 10000) / 100;
-        }
-        prevTotal = item.total;
-        grandTotal += item.total;
-
-        return {
-          month: item.month,
-          voucherCount: item.voucherCount,
-          totalExpenses: Math.round(item.total * 100) / 100,
-          directExpenses: Math.round(item.direct * 100) / 100,
-          indirectExpenses: Math.round(item.indirect * 100) / 100,
-          variationPercentage: variation,
-        };
-      });
+      let prevTotal: number | undefined;
+      let grand = new Decimal(0);
+      const rows: ExpensesMonthlyRow[] = Array.from(monthMap.keys())
+        .sort()
+        .map((ym) => {
+          const m = monthMap.get(ym)!;
+          const total = m.direct + m.indirect;
+          const variation =
+            prevTotal !== undefined && prevTotal !== 0 ? r2(((total - prevTotal) / Math.abs(prevTotal)) * 100) : undefined;
+          prevTotal = total;
+          grand = grand.plus(total);
+          return {
+            month: ym,
+            voucherCount: m.vouchers.size,
+            totalExpenses: r2(total),
+            directExpenses: r2(m.direct),
+            indirectExpenses: r2(m.indirect),
+            variationPercentage: variation,
+          };
+        });
 
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
-        totalExpenses: Math.round(grandTotal * 100) / 100,
-        monthlyAverage:
-          rows.length > 0 ? Math.round((grandTotal / rows.length) * 100) / 100 : 0,
+        totalExpenses: r2(grand),
+        monthlyAverage: rows.length > 0 ? r2(grand.div(rows.length)) : 0,
         rows,
       };
     });
@@ -1278,84 +1225,51 @@ export class ReportsService {
     toDate?: string,
   ): Promise<ExpensesVendorReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const ctx = await this.loadExpenseContext(qr, tenantId, companyId, from, to);
 
-      const qb = qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('je')
-        .innerJoinAndSelect('je.voucher', 'v')
-        .innerJoinAndSelect('je.ledger', 'ledger')
-        .leftJoinAndSelect('ledger.group', 'grp')
-        .where('je.tenant_id = :tenantId', { tenantId })
-        .andWhere('v.company_id = :companyId', { companyId })
-        .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-        .andWhere('je.entry_type = :debit', { debit: 'DEBIT' })
-        .andWhere(
-          "(grp.nature = 'EXPENSE' OR grp.name ILIKE '%Expense%' OR ledger.name ILIKE '%Expense%')",
-        );
+      const netByVoucher = new Map<string, number>();
+      for (const l of ctx.lines) netByVoucher.set(l.voucherId, (netByVoucher.get(l.voucherId) || 0) + ctx.signed(l));
+      const payees = await this.resolvePayees(qr, tenantId, companyId, [...netByVoucher.keys()], ctx);
 
-      if (fromDate) qb.andWhere('v.voucher_date >= :fromDate', { fromDate });
-      if (toDate) qb.andWhere('v.voucher_date <= :toDate', { toDate });
-
-      const expenseEntries = await qb.getMany();
-
-      // Find the corresponding credit entries for each voucher to identify the vendor/party
-      const vendorMap = new Map<
-        string,
-        { vendorName: string; voucherCount: number; totalAmount: number }
-      >();
-      let grandTotal = 0;
-
-      for (const je of expenseEntries) {
-        const amt = Number(je.amount) || 0;
-        grandTotal += amt;
-
-        // Fetch other legs of this voucher
-        const counterLeg = await qr.manager
-          .getRepository(JournalEntryOrmEntity)
-          .createQueryBuilder('c')
-          .innerJoinAndSelect('c.ledger', 'cl')
-          .where('c.voucher_id = :vId', { vId: je.voucherId })
-          .andWhere('c.entry_type = :credit', { credit: 'CREDIT' })
-          .getOne();
-
-        const vName = counterLeg?.ledger?.name || je.narration || 'General / Sundry Vendor';
-
-        if (!vendorMap.has(vName)) {
-          vendorMap.set(vName, {
-            vendorName: vName,
-            voucherCount: 0,
-            totalAmount: 0,
-          });
+      const vendorMap = new Map<string, { vendorId?: string; vendorName: string; isVendor: boolean; vouchers: Set<string>; total: number; maxSingle: number }>();
+      let grand = 0;
+      for (const [voucherId, amount] of netByVoucher) {
+        grand += amount;
+        const list = payees.get(voucherId);
+        const targets = list && list.length ? list : [{ key: 'unattributed', name: 'Unattributed (journal adjustments)', isVendor: false, weight: 1 }];
+        for (const t of targets) {
+          const share = amount * t.weight;
+          const v = vendorMap.get(t.key) || { vendorId: t.isVendor ? t.key : undefined, vendorName: t.name, isVendor: t.isVendor, vouchers: new Set<string>(), total: 0, maxSingle: 0 };
+          v.vouchers.add(voucherId);
+          v.total += share;
+          v.maxSingle = Math.max(v.maxSingle, share);
+          vendorMap.set(t.key, v);
         }
-
-        const vObj = vendorMap.get(vName)!;
-        vObj.voucherCount += 1;
-        vObj.totalAmount += amt;
       }
 
       const rows: ExpensesVendorRow[] = Array.from(vendorMap.values()).map((v) => ({
+        vendorId: v.vendorId,
         vendorName: v.vendorName,
-        voucherCount: v.voucherCount,
-        totalAmount: Math.round(v.totalAmount * 100) / 100,
-        percentageOfTotal:
-          grandTotal > 0
-            ? Math.round((v.totalAmount / grandTotal) * 10000) / 100
-            : 0,
-        tdsApplicable: v.totalAmount >= 30000,
+        voucherCount: v.vouchers.size,
+        totalAmount: r2(v.total),
+        percentageOfTotal: grand !== 0 ? r2((v.total / grand) * 100) : 0,
+        // Sec 194C thresholds (single bill > 30,000 or > 1,00,000 in the year);
+        // other sections (194J/194I...) depend on the nature of the payment.
+        tdsApplicable: v.isVendor && (v.maxSingle > 30000 || v.total > 100000),
       }));
-
       rows.sort((a, b) => b.totalAmount - a.totalAmount);
 
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
-        totalExpenses: Math.round(grandTotal * 100) / 100,
+        totalExpenses: r2(grand),
         rows,
       };
     });
@@ -1368,82 +1282,41 @@ export class ReportsService {
     toDate?: string,
   ): Promise<ExpensesCategoryReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const { byId, kinds, lines, signed } = await this.loadExpenseContext(qr, tenantId, companyId, from, to);
 
-      const qb = qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('je')
-        .innerJoinAndSelect('je.voucher', 'v')
-        .innerJoinAndSelect('je.ledger', 'ledger')
-        .leftJoinAndSelect('ledger.group', 'grp')
-        .where('je.tenant_id = :tenantId', { tenantId })
-        .andWhere('v.company_id = :companyId', { companyId })
-        .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-        .andWhere('je.entry_type = :debit', { debit: 'DEBIT' })
-        .andWhere(
-          "(grp.nature = 'EXPENSE' OR grp.name ILIKE '%Expense%' OR ledger.name ILIKE '%Expense%')",
-        );
-
-      if (fromDate) qb.andWhere('v.voucher_date >= :fromDate', { fromDate });
-      if (toDate) qb.andWhere('v.voucher_date <= :toDate', { toDate });
-
-      const entries = await qb.getMany();
-      const catMap = new Map<
-        string,
-        {
-          groupId: string;
-          categoryName: string;
-          nature: string;
-          voucherCount: number;
-          totalAmount: number;
-        }
-      >();
-      let grandTotal = 0;
-
-      for (const je of entries) {
-        const catName = je.ledger?.group?.name || je.ledger?.name || 'Operating Expenses';
-        const gId = je.ledger?.groupId || 'grp-exp';
-        const amt = Number(je.amount) || 0;
-        grandTotal += amt;
-
-        if (!catMap.has(catName)) {
-          catMap.set(catName, {
-            groupId: gId,
-            categoryName: catName,
-            nature: je.ledger?.group?.nature || 'EXPENSE',
-            voucherCount: 0,
-            totalAmount: 0,
-          });
-        }
-
-        const obj = catMap.get(catName)!;
-        obj.voucherCount += 1;
-        obj.totalAmount += amt;
+      const catMap = new Map<string, { groupId: string; categoryName: string; nature: string; vouchers: Set<string>; total: number }>();
+      let grand = 0;
+      for (const l of lines) {
+        const ledger = byId.get(l.ledgerId)!;
+        const kind = kinds.get(l.ledgerId)!;
+        const c = catMap.get(ledger.groupId) || { groupId: ledger.groupId, categoryName: kind.groupName, nature: kind.isDirect ? 'DIRECT' : 'INDIRECT', vouchers: new Set<string>(), total: 0 };
+        c.vouchers.add(l.voucherId);
+        c.total += signed(l);
+        grand += signed(l);
+        catMap.set(ledger.groupId, c);
       }
 
       const rows: ExpensesCategoryRow[] = Array.from(catMap.values()).map((c) => ({
         groupId: c.groupId,
         categoryName: c.categoryName,
         nature: c.nature,
-        voucherCount: c.voucherCount,
-        totalAmount: Math.round(c.totalAmount * 100) / 100,
-        percentageOfTotal:
-          grandTotal > 0
-            ? Math.round((c.totalAmount / grandTotal) * 10000) / 100
-            : 0,
+        voucherCount: c.vouchers.size,
+        totalAmount: r2(c.total),
+        percentageOfTotal: grand !== 0 ? r2((c.total / grand) * 100) : 0,
       }));
-
       rows.sort((a, b) => b.totalAmount - a.totalAmount);
 
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
-        totalExpenses: Math.round(grandTotal * 100) / 100,
+        totalExpenses: r2(grand),
         rows,
       };
     });
@@ -1457,62 +1330,51 @@ export class ReportsService {
     voucherType?: string,
   ): Promise<ExpensesRegisterReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const ctx = await this.loadExpenseContext(qr, tenantId, companyId, from, to);
+      const lines = voucherType ? ctx.lines.filter((l) => l.voucherType === voucherType) : ctx.lines;
+      const payees = await this.resolvePayees(qr, tenantId, companyId, lines.map((l) => l.voucherId), ctx);
 
-      const qb = qr.manager
-        .getRepository(JournalEntryOrmEntity)
-        .createQueryBuilder('je')
-        .innerJoinAndSelect('je.voucher', 'v')
-        .innerJoinAndSelect('je.ledger', 'ledger')
-        .leftJoinAndSelect('ledger.group', 'grp')
-        .where('je.tenant_id = :tenantId', { tenantId })
-        .andWhere('v.company_id = :companyId', { companyId })
-        .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-        .andWhere('je.entry_type = :debit', { debit: 'DEBIT' })
-        .andWhere(
-          "(grp.nature = 'EXPENSE' OR grp.name ILIKE '%Expense%' OR ledger.name ILIKE '%Expense%')",
-        );
-
-      if (fromDate) qb.andWhere('v.voucher_date >= :fromDate', { fromDate });
-      if (toDate) qb.andWhere('v.voucher_date <= :toDate', { toDate });
-      if (voucherType) qb.andWhere('v.voucher_type = :voucherType', { voucherType });
-
-      qb.orderBy('v.voucher_date', 'DESC');
-
-      const entries = await qb.getMany();
-      let totalAmount = 0;
-
-      const rows: ExpensesRegisterRow[] = entries.map((je) => {
-        const amt = Number(je.amount) || 0;
-        totalAmount += amt;
-
+      let total = 0;
+      const rows: ExpensesRegisterRow[] = [...lines].reverse().map((l) => {
+        const amt = ctx.signed(l);
+        total += amt;
         return {
-          voucherId: je.voucherId,
-          voucherDate: je.voucher?.voucherDate || '',
-          voucherNumber: je.voucher?.voucherNumber || '',
-          voucherType: je.voucher?.voucherType || '',
-          ledgerName: je.ledger?.name || '',
-          categoryName: je.ledger?.group?.name || 'Operational Expenses',
-          narration: je.narration || je.voucher?.idempotencyKey || undefined,
-          amount: Math.round(amt * 100) / 100,
+          voucherId: l.voucherId,
+          voucherDate: l.date,
+          voucherNumber: l.voucherNumber,
+          voucherType: l.voucherType,
+          ledgerName: ctx.byId.get(l.ledgerId)?.name || '',
+          categoryName: ctx.kinds.get(l.ledgerId)?.groupName || '',
+          vendorName: (payees.get(l.voucherId) || []).map((p) => p.name).join(', ') || undefined,
+          narration: l.narration || undefined,
+          amount: r2(amt),
         };
       });
 
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
-        totalExpenses: Math.round(totalAmount * 100) / 100,
-        voucherCount: rows.length,
+        totalExpenses: r2(total),
+        voucherCount: new Set(rows.map((r) => r.voucherId)).size,
         rows,
       };
     });
   }
 
+  /**
+   * Purchases by purchase ledger. Purchase bills are posted as PURCHASE
+   * vouchers with no item lines, so there is no item/quantity data to report;
+   * this groups purchases by the purchase/expense ledger they were booked to,
+   * with the input-tax legs of each voucher apportioned to its purchase legs.
+   * Debit notes (purchase returns) are deducted.
+   */
   async getPurchasesItemReport(
     tenantId: string,
     companyId: string,
@@ -1520,95 +1382,73 @@ export class ReportsService {
     toDate?: string,
   ): Promise<PurchasesItemReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const groups = await loadGroupIndex(qr, tenantId, companyId);
+      const ledgers = await loadLedgers(qr, tenantId, companyId);
+      const kinds = new Map(ledgers.map((l) => [l.id, classifyLedger(l, groups)]));
+      const byId = new Map(ledgers.map((l) => [l.id, l]));
+      const lines = await loadPostedLines(qr, tenantId, companyId, { from, to, voucherTypes: ['PURCHASE', 'DEBIT_NOTE'] });
 
-      const qb = qr.manager
-        .getRepository(InvoiceItemOrmEntity)
-        .createQueryBuilder('line')
-        .innerJoinAndSelect('line.invoice', 'inv')
-        .leftJoinAndSelect('line.item', 'item')
-        .where('inv.tenant_id = :tenantId', { tenantId })
-        .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere('inv.status != :cancelled', { cancelled: 'CANCELLED' });
-
-      if (fromDate) qb.andWhere('inv.invoice_date >= :fromDate', { fromDate });
-      if (toDate) qb.andWhere('inv.invoice_date <= :toDate', { toDate });
-
-      const items = await qb.getMany();
-      const itemMap = new Map<string, PurchasesItemRow>();
-
-      for (const line of items) {
-        const itemId = line.itemId || line.description || 'unmapped';
-        const name = line.item?.name || line.description || 'Trading Stock';
-        const qty = Number(line.quantity) || 1;
-        const taxable = Number(line.taxableAmount) || Number(line.totalAmount) || 0;
-        const tax =
-          (Number(line.cgstAmount) || 0) +
-          (Number(line.sgstAmount) || 0) +
-          (Number(line.igstAmount) || 0);
-        const total = Number(line.totalAmount) || taxable + tax;
-
-        if (!itemMap.has(itemId)) {
-          itemMap.set(itemId, {
-            itemId,
-            itemName: name,
-            itemCode: line.item?.itemCode || undefined,
-            hsnSacCode: line.hsnSacCode || line.item?.hsnSacCode || undefined,
-            uom: line.item?.uom || 'NOS',
-            quantityPurchased: 0,
-            avgPurchasePrice: 0,
-            taxableAmount: 0,
-            totalTax: 0,
-            totalAmount: 0,
-          });
+      const map = new Map<string, PurchasesItemRow & { vouchers: Set<string> }>();
+      for (const [voucherId, legs] of groupByVoucher(lines)) {
+        const isReturn = legs[0].voucherType === 'DEBIT_NOTE';
+        const sign = isReturn ? -1 : 1;
+        // Purchase side: debits on a purchase bill, credits on a debit note.
+        const onSide = (l: PostedLine) => (isReturn ? !l.isDebit : l.isDebit);
+        const goods = legs.filter((l) => onSide(l) && (kinds.get(l.ledgerId)!.isPurchase || kinds.get(l.ledgerId)!.isExpense));
+        const tax = legs.filter((l) => onSide(l) && kinds.get(l.ledgerId)!.isTax).reduce((s, l) => s + l.amount, 0);
+        const goodsTotal = goods.reduce((s, l) => s + l.amount, 0);
+        for (const g of goods) {
+          const ledger = byId.get(g.ledgerId)!;
+          const row =
+            map.get(g.ledgerId) ||
+            ({
+              itemId: g.ledgerId,
+              itemName: ledger.name,
+              itemCode: ledger.code,
+              hsnSacCode: undefined,
+              uom: '-',
+              quantityPurchased: 0,
+              avgPurchasePrice: 0,
+              taxableAmount: 0,
+              totalTax: 0,
+              totalAmount: 0,
+              voucherCount: 0,
+              vouchers: new Set<string>(),
+            } as any);
+          const taxShare = goodsTotal > 0 ? (tax * g.amount) / goodsTotal : 0;
+          row.taxableAmount += sign * g.amount;
+          row.totalTax += sign * taxShare;
+          row.totalAmount += sign * (g.amount + taxShare);
+          row.vouchers.add(voucherId);
+          map.set(g.ledgerId, row);
         }
-
-        const e = itemMap.get(itemId)!;
-        e.quantityPurchased += qty;
-        e.taxableAmount += taxable;
-        e.totalTax += tax;
-        e.totalAmount += total;
       }
 
-      const rows = Array.from(itemMap.values()).map((r) => ({
+      const rows = Array.from(map.values()).map(({ vouchers, ...r }) => ({
         ...r,
-        quantityPurchased: Math.round(r.quantityPurchased * 100) / 100,
-        avgPurchasePrice:
-          r.quantityPurchased > 0
-            ? Math.round((r.taxableAmount / r.quantityPurchased) * 100) / 100
-            : 0,
-        taxableAmount: Math.round(r.taxableAmount * 100) / 100,
-        totalTax: Math.round(r.totalTax * 100) / 100,
-        totalAmount: Math.round(r.totalAmount * 100) / 100,
+        voucherCount: vouchers.size,
+        taxableAmount: r2(r.taxableAmount),
+        totalTax: r2(r.totalTax),
+        totalAmount: r2(r.totalAmount),
       }));
-
       rows.sort((a, b) => b.totalAmount - a.totalAmount);
-
-      let totalQuantity = 0;
-      let totalTaxable = 0;
-      let totalTax = 0;
-      let totalPurchases = 0;
-
-      for (const r of rows) {
-        totalQuantity += r.quantityPurchased;
-        totalTaxable += r.taxableAmount;
-        totalTax += r.totalTax;
-        totalPurchases += r.totalAmount;
-      }
+      const sum = (k: 'taxableAmount' | 'totalTax' | 'totalAmount') => r2(rows.reduce((s, r) => s.plus(r[k]), new Decimal(0)));
 
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        companyName: company.legalName,
+        fromDate: from,
+        toDate: to,
         generatedAt: new Date().toISOString(),
         currency: 'INR',
         totalItemsPurchased: rows.length,
-        totalQuantity: Math.round(totalQuantity * 100) / 100,
-        totalTaxable: Math.round(totalTaxable * 100) / 100,
-        totalTax: Math.round(totalTax * 100) / 100,
-        totalPurchases: Math.round(totalPurchases * 100) / 100,
+        totalQuantity: 0,
+        totalTaxable: sum('taxableAmount'),
+        totalTax: sum('totalTax'),
+        totalPurchases: sum('totalAmount'),
         rows,
       };
     });
@@ -1618,277 +1458,245 @@ export class ReportsService {
   // --- CASH & BANK AUDIT SUITE ---
   // =========================================================================
 
+  /** Frontend tab ids and older API ids -> canonical audit type. */
+  private static readonly CASH_AUDIT_ALIASES: Record<string, string> = {
+    'cash-over-10k': 'payments-above-10k',
+    'cash-payments-over-10k': 'payments-above-10k',
+    'cash-over-2l': 'receipts-above-2lakh',
+    'cash-receipts-over-2l': 'receipts-above-2lakh',
+    'cash-payments-non-pv': 'payments-not-pv',
+    'cash-receipts-non-rv': 'receipts-not-rv',
+    'cash-capital-transactions': 'capital-cash',
+    'cash-payments-above-10k': 'payments-above-10k',
+    'cash-receipts-above-10k': 'receipts-above-10k',
+    'cash-receipts-above-2lakh': 'receipts-above-2lakh',
+  };
+
   async getCashBankAuditReport(
     tenantId: string,
     companyId: string,
-    auditType: string = 'cash-negative',
+    auditTypeRaw: string = 'cash-negative',
     fromDate?: string,
     toDate?: string,
   ): Promise<CashBankAuditReport> {
+    const auditType = ReportsService.CASH_AUDIT_ALIASES[auditTypeRaw] || auditTypeRaw;
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const groups = await loadGroupIndex(qr, tenantId, companyId);
+      const ledgers = await loadLedgers(qr, tenantId, companyId);
+      const kinds = new Map(ledgers.map((l) => [l.id, classifyLedger(l, groups)]));
+      const byId = new Map(ledgers.map((l) => [l.id, l]));
+      const partiesByLedger = await loadPartiesByLedger(qr, tenantId, companyId);
+      const k = (id: string) => kinds.get(id)!;
+      const nameOf = (id: string) => soleParty(partiesByLedger, id)?.name || byId.get(id)?.name || 'Unknown';
 
+      const cashIds = ledgers.filter((l) => k(l.id).isCash).map((l) => l.id);
+      const bankIds = ledgers.filter((l) => k(l.id).isBank).map((l) => l.id);
+      const rows: CashBankAuditRow[] = [];
       let remarks = '';
       let actionGuidance = '';
-      const rows: CashBankAuditRow[] = [];
 
-      // Fetch all Cash and Bank ledgers
-      const cashBankLedgers = await qr.manager
-        .getRepository(LedgerOrmEntity)
-        .createQueryBuilder('l')
-        .leftJoinAndSelect('l.group', 'grp')
-        .where('l.tenant_id = :tenantId', { tenantId })
-        .andWhere('l.company_id = :companyId', { companyId })
-        .andWhere(
-          '(l.is_bank_or_cash = true OR grp.name ILIKE :cash OR grp.name ILIKE :bank OR l.name ILIKE :cash OR l.name ILIKE :bank)',
-          { cash: '%Cash%', bank: '%Bank%' },
-        )
-        .getMany();
-
-      const cashLedgers = cashBankLedgers.filter(
-        (l) =>
-          (l.group?.name || '').toLowerCase().includes('cash') ||
-          l.name.toLowerCase().includes('cash'),
-      );
-      const bankLedgers = cashBankLedgers.filter(
-        (l) =>
-          (l.group?.name || '').toLowerCase().includes('bank') ||
-          l.name.toLowerCase().includes('bank'),
-      );
-
-      // 1. CASH NEGATIVE BALANCE
-      if (auditType === 'cash-negative') {
-        remarks =
-          'Cash Balance can never be negative, you cannot spend what you do not have.';
-        actionGuidance = 'Check for Missing Receipts or Duplicate Payments.';
-
-        for (const cl of cashLedgers) {
-          let runningBalance = Number(cl.openingBalance) || 0;
-
-          const entries = await qr.manager
-            .getRepository(JournalEntryOrmEntity)
-            .createQueryBuilder('je')
-            .innerJoinAndSelect('je.voucher', 'v')
-            .where('je.tenant_id = :tenantId', { tenantId })
-            .andWhere('je.ledger_id = :lId', { lId: cl.id })
-            .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-            .orderBy('v.voucher_date', 'ASC')
-            .addOrderBy('je.line_index', 'ASC')
-            .getMany();
-
-          for (const je of entries) {
-            const amt = Number(je.amount) || 0;
-            if (je.entryType === 'DEBIT') {
-              runningBalance += amt;
-            } else {
-              runningBalance -= amt;
-            }
-
-            if (runningBalance < 0) {
+      // Running end-of-day balances; one finding per account per day that closes negative.
+      const negativeBalances = async (ids: string[], label: string) => {
+        if (!ids.length) return;
+        const pre = netByLedger(await loadPostedLines(qr, tenantId, companyId, { ledgerIds: ids, before: from }));
+        const lines = await loadPostedLines(qr, tenantId, companyId, { ledgerIds: ids, from, to });
+        for (const id of ids) {
+          const l = byId.get(id)!;
+          const p = pre.get(id) || { dr: 0, cr: 0 };
+          let bal = openingAsDebit(l, k(id)) + p.dr - p.cr;
+          const days = new Map<string, PostedLine[]>();
+          for (const e of lines.filter((x) => x.ledgerId === id)) {
+            const arr = days.get(e.date) || [];
+            arr.push(e);
+            days.set(e.date, arr);
+          }
+          for (const [date, entries] of days) {
+            const dayNet = entries.reduce((s, e) => s + (e.isDebit ? e.amount : -e.amount), 0);
+            bal += dayNet;
+            if (bal < -0.005) {
+              const last = entries[entries.length - 1];
               rows.push({
-                date: je.voucher?.voucherDate || '',
-                accountName: cl.name,
-                voucherType: je.voucher?.voucherType || '',
-                voucherNumber: je.voucher?.voucherNumber || '',
-                particulars: je.narration || 'Excess Cash Outflow',
-                amount: Math.round(amt * 100) / 100,
-                balanceAfterTransaction: Math.round(runningBalance * 100) / 100,
-                violationReason: 'Negative physical cash balance detected',
+                date,
+                accountName: l.name,
+                voucherType: last.voucherType,
+                voucherNumber: entries.map((e) => e.voucherNumber).filter((v, i, a) => a.indexOf(v) === i).join(', '),
+                particulars: `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}; net ${dayNet < 0 ? 'outflow' : 'inflow'} for the day`,
+                amount: r2(Math.abs(dayNet)),
+                balanceAfterTransaction: r2(bal),
+                violationReason: `${label} balance negative at day end`,
                 statutoryLimitExceeded: true,
               });
             }
           }
         }
-      }
+      };
 
-      // 2. BANK NEGATIVE BALANCE
-      else if (auditType === 'bank-negative') {
-        remarks = 'Bank account has dropped below zero without active overdraft.';
-        actionGuidance =
-          'Check for dishonored cheques or unrecorded customer deposits.';
+      if (auditType === 'cash-negative' || auditType === 'bank-negative') {
+        const isCash = auditType === 'cash-negative';
+        remarks = isCash
+          ? 'Cash balance can never be negative - you cannot spend cash you do not have.'
+          : 'Bank account balance went below zero (overdraft / cash-credit accounts are excluded).';
+        actionGuidance = isCash
+          ? 'Check for missing receipts, cash deposits recorded on the wrong date, or duplicate payments.'
+          : 'Check for dishonoured cheques, unrecorded deposits, or reclassify the account as Bank OD if it is an overdraft.';
+        await negativeBalances(isCash ? cashIds : bankIds.filter((id) => !k(id).isOverdraft), isCash ? 'Cash' : 'Bank');
+      } else {
+        // Every other audit looks at whole vouchers touching cash/bank ledgers in the period.
+        const touched = await loadPostedLines(qr, tenantId, companyId, { from, to, ledgerIds: [...cashIds, ...bankIds] });
+        const legsAll = await loadPostedLines(qr, tenantId, companyId, { voucherIds: [...new Set(touched.map((t) => t.voucherId))] });
+        const vouchers = [...groupByVoucher(legsAll).values()];
+        const isCashL = (l: PostedLine) => k(l.ledgerId).isCash;
+        const isBankL = (l: PostedLine) => k(l.ledgerId).isBank;
+        const counterNames = (legs: PostedLine[], debitSide: boolean, exclude: (l: PostedLine) => boolean) =>
+          legs.filter((l) => l.isDebit === debitSide && !exclude(l)).map((l) => nameOf(l.ledgerId)).join(', ');
+        const push = (legs: PostedLine[], account: PostedLine, amount: number, counter: string, extra: Partial<CashBankAuditRow> = {}) =>
+          rows.push({
+            date: account.date,
+            accountName: byId.get(account.ledgerId)?.name || '',
+            voucherType: account.voucherType,
+            voucherNumber: account.voucherNumber,
+            particulars: account.narration || legs.find((l) => l.narration)?.narration || '-',
+            counterAccountName: counter || undefined,
+            amount: r2(amount),
+            ...extra,
+          });
 
-        for (const bl of bankLedgers) {
-          let runningBalance = Number(bl.openingBalance) || 0;
-
-          const entries = await qr.manager
-            .getRepository(JournalEntryOrmEntity)
-            .createQueryBuilder('je')
-            .innerJoinAndSelect('je.voucher', 'v')
-            .where('je.tenant_id = :tenantId', { tenantId })
-            .andWhere('je.ledger_id = :lId', { lId: bl.id })
-            .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-            .orderBy('v.voucher_date', 'ASC')
-            .getMany();
-
-          for (const je of entries) {
-            const amt = Number(je.amount) || 0;
-            runningBalance += je.entryType === 'DEBIT' ? amt : -amt;
-
-            if (runningBalance < 0) {
-              rows.push({
-                date: je.voucher?.voucherDate || '',
-                accountName: bl.name,
-                voucherType: je.voucher?.voucherType || '',
-                voucherNumber: je.voucher?.voucherNumber || '',
-                particulars: je.narration || 'Overdraft transaction',
-                amount: Math.round(amt * 100) / 100,
-                balanceAfterTransaction: Math.round(runningBalance * 100) / 100,
-                violationReason: 'Unsecured negative bank balance',
-              });
+        // Per-person per-day cash aggregation (Sec 40A(3) / 269ST are per person per day).
+        const cashByPersonDay = (paying: boolean) => {
+          const agg = new Map<string, { date: string; person: string; total: number; vouchers: string[]; legs: PostedLine[] }>();
+          for (const legs of vouchers) {
+            const cashLegs = legs.filter((l) => isCashL(l) && l.isDebit !== paying);
+            if (!cashLegs.length) continue;
+            // Persons = opposite-side legs that are not cash/bank (bank legs are deposits/withdrawals, not payees).
+            const persons = legs.filter((l) => l.isDebit === paying && !isCashL(l) && !isBankL(l) && !k(l.ledgerId).isTax);
+            const cashAmt = cashLegs.reduce((s, l) => s + l.amount, 0);
+            const personTotal = persons.reduce((s, l) => s + l.amount, 0) || 1;
+            for (const p of persons) {
+              const key = `${p.date}|${p.ledgerId}`;
+              const a = agg.get(key) || { date: p.date, person: nameOf(p.ledgerId), total: 0, vouchers: [], legs: [] };
+              a.total += (cashAmt * p.amount) / personTotal;
+              a.vouchers.push(p.voucherNumber);
+              a.legs.push(cashLegs[0]);
+              agg.set(key, a);
             }
           }
-        }
-      }
-
-      // 3. INTER-BANK TRANSFERS (CONTRA)
-      else if (auditType === 'inter-bank') {
-        remarks = 'Internal fund movement between company bank accounts.';
-        actionGuidance =
-          'Reconcile with both bank passbooks to ensure both legs are cleared.';
-
-        const qb = qr.manager
-          .getRepository(JournalEntryOrmEntity)
-          .createQueryBuilder('je')
-          .innerJoinAndSelect('je.voucher', 'v')
-          .innerJoinAndSelect('je.ledger', 'l')
-          .where('je.tenant_id = :tenantId', { tenantId })
-          .andWhere('v.company_id = :companyId', { companyId })
-          .andWhere('v.voucher_type = :contra', { contra: 'CONTRA' })
-          .andWhere('je.entry_type = :debit', { debit: 'DEBIT' });
-
-        const entries = await qb.getMany();
-        for (const je of entries) {
+          return [...agg.values()];
+        };
+        const pushAggregate = (a: { date: string; person: string; total: number; vouchers: string[]; legs: PostedLine[] }, reason: string) =>
           rows.push({
-            date: je.voucher?.voucherDate || '',
-            accountName: je.ledger?.name || 'Bank Account',
-            voucherType: 'CONTRA',
-            voucherNumber: je.voucher?.voucherNumber || '',
-            particulars: je.narration || 'Inter-Bank Transfer',
-            amount: Math.round(Number(je.amount) * 100) / 100,
+            date: a.date,
+            accountName: byId.get(a.legs[0].ledgerId)?.name || 'Cash',
+            voucherType: a.legs[0].voucherType,
+            voucherNumber: [...new Set(a.vouchers)].join(', '),
+            particulars: `${new Set(a.vouchers).size} voucher(s) with ${a.person} on this day`,
+            counterAccountName: a.person,
+            amount: r2(a.total),
+            violationReason: reason,
+            statutoryLimitExceeded: true,
           });
-        }
-      }
 
-      // 4. CASH PAYMENTS > 10,000 (SEC 40A(3))
-      else if (auditType === 'cash-over-10k') {
-        remarks =
-          'Critical Tax Audit Compliance (Sec 40A(3)): Cash payments exceeding ₹10,000 per person per day are 100% disallowed.';
-        actionGuidance =
-          'Convert to banking/digital channels or claim exemption under Rule 6DD.';
-
-        const cashIds = cashLedgers.map((c) => c.id);
-        if (cashIds.length > 0) {
-          const qb = qr.manager
-            .getRepository(JournalEntryOrmEntity)
-            .createQueryBuilder('je')
-            .innerJoinAndSelect('je.voucher', 'v')
-            .innerJoinAndSelect('je.ledger', 'l')
-            .where('je.tenant_id = :tenantId', { tenantId })
-            .andWhere('v.company_id = :companyId', { companyId })
-            .andWhere('je.ledger_id IN (:...cashIds)', { cashIds })
-            .andWhere('je.entry_type = :credit', { credit: 'CREDIT' })
-            .andWhere('je.amount > 10000');
-
-          const entries = await qb.getMany();
-          for (const je of entries) {
-            rows.push({
-              date: je.voucher?.voucherDate || '',
-              accountName: je.ledger?.name || 'Cash',
-              voucherType: je.voucher?.voucherType || '',
-              voucherNumber: je.voucher?.voucherNumber || '',
-              particulars: je.narration || 'High-value Cash Disbursal',
-              amount: Math.round(Number(je.amount) * 100) / 100,
-              violationReason:
-                'Section 40A(3) Disallowance Alert (> ₹10,000 in cash)',
-              statutoryLimitExceeded: true,
-            });
+        switch (auditType) {
+          case 'inter-bank': {
+            remarks = 'Fund transfers between the company\'s own bank accounts.';
+            actionGuidance = 'Reconcile with both bank statements to ensure both legs are cleared on the same dates.';
+            for (const legs of vouchers) {
+              const dr = legs.filter((l) => l.isDebit && isBankL(l));
+              const cr = legs.filter((l) => !l.isDebit && isBankL(l));
+              if (dr.length && cr.length) {
+                for (const d of dr) push(legs, d, d.amount, `From ${cr.map((c) => nameOf(c.ledgerId)).join(', ')}`);
+              }
+            }
+            break;
           }
-        }
-      }
-
-      // 5. CASH RECEIPTS >= 2,00,000 (SEC 269ST)
-      else if (auditType === 'cash-over-2l') {
-        remarks =
-          'Severe Statutory Violation (Sec 269ST): Accepting cash of ₹2,00,000 or more attracts a 100% penalty under Sec 271DA.';
-        actionGuidance =
-          'Immediate auditor check - reject cash above threshold and accept only banking modes.';
-
-        const cashIds = cashLedgers.map((c) => c.id);
-        if (cashIds.length > 0) {
-          const qb = qr.manager
-            .getRepository(JournalEntryOrmEntity)
-            .createQueryBuilder('je')
-            .innerJoinAndSelect('je.voucher', 'v')
-            .innerJoinAndSelect('je.ledger', 'l')
-            .where('je.tenant_id = :tenantId', { tenantId })
-            .andWhere('v.company_id = :companyId', { companyId })
-            .andWhere('je.ledger_id IN (:...cashIds)', { cashIds })
-            .andWhere('je.entry_type = :debit', { debit: 'DEBIT' })
-            .andWhere('je.amount >= 200000');
-
-          const entries = await qb.getMany();
-          for (const je of entries) {
-            rows.push({
-              date: je.voucher?.voucherDate || '',
-              accountName: je.ledger?.name || 'Cash',
-              voucherType: je.voucher?.voucherType || '',
-              voucherNumber: je.voucher?.voucherNumber || '',
-              particulars: je.narration || 'High-value Cash Inflow',
-              amount: Math.round(Number(je.amount) * 100) / 100,
-              violationReason:
-                'Section 269ST Penalty Risk (Cash receipt >= ₹2,00,000)',
-              statutoryLimitExceeded: true,
-            });
+          case 'cash-withdrawals':
+          case 'cash-deposits': {
+            const withdrawal = auditType === 'cash-withdrawals';
+            remarks = withdrawal ? 'Cash withdrawn from bank accounts into cash-in-hand.' : 'Cash deposited from cash-in-hand into bank accounts.';
+            actionGuidance = 'Match each entry with the bank statement and the cash book on the same date.';
+            for (const legs of vouchers) {
+              const cashSide = legs.filter((l) => isCashL(l) && l.isDebit === withdrawal);
+              const bankSide = legs.filter((l) => isBankL(l) && l.isDebit !== withdrawal);
+              if (cashSide.length && bankSide.length) {
+                for (const c of cashSide) push(legs, c, c.amount, bankSide.map((b) => nameOf(b.ledgerId)).join(', '));
+              }
+            }
+            break;
           }
-        }
-      }
-
-      // 6. DEFAULT / CASH EXPENSES / WITHDRAWALS / DEPOSITS
-      else {
-        remarks = 'Routine Cash and Bank Governance Register.';
-        actionGuidance =
-          'Review transaction audit trail and ensure proper voucher authorizations.';
-
-        const cashIds = cashLedgers.map((c) => c.id);
-        if (cashIds.length > 0) {
-          const qb = qr.manager
-            .getRepository(JournalEntryOrmEntity)
-            .createQueryBuilder('je')
-            .innerJoinAndSelect('je.voucher', 'v')
-            .innerJoinAndSelect('je.ledger', 'l')
-            .where('je.tenant_id = :tenantId', { tenantId })
-            .andWhere('v.company_id = :companyId', { companyId })
-            .andWhere('je.ledger_id IN (:...cashIds)', { cashIds })
-            .take(50);
-
-          const entries = await qb.getMany();
-          for (const je of entries) {
-            rows.push({
-              date: je.voucher?.voucherDate || '',
-              accountName: je.ledger?.name || 'Cash',
-              voucherType: je.voucher?.voucherType || '',
-              voucherNumber: je.voucher?.voucherNumber || '',
-              particulars: je.narration || 'Cash Transaction',
-              amount: Math.round(Number(je.amount) * 100) / 100,
-            });
+          case 'cash-expenses':
+          case 'cash-income': {
+            const expenses = auditType === 'cash-expenses';
+            remarks = expenses ? 'Expenses paid in cash.' : 'Income received in cash.';
+            actionGuidance = expenses ? 'Ensure each cash expense has a supporting bill and is within limits.' : 'Verify cash income is deposited and reflected in sales/GST returns.';
+            for (const legs of vouchers) {
+              const cashLegs = legs.filter((l) => isCashL(l) && l.isDebit !== expenses);
+              if (!cashLegs.length) continue;
+              const targets = legs.filter((l) => l.isDebit === expenses && k(l.ledgerId).nature === (expenses ? 'EXPENSE' : 'INCOME'));
+              for (const t of targets) push(legs, cashLegs[0], t.amount, nameOf(t.ledgerId));
+            }
+            break;
           }
+          case 'payments-not-pv':
+          case 'receipts-not-rv': {
+            const payments = auditType === 'payments-not-pv';
+            const expected = payments ? 'PAYMENT' : 'RECEIPT';
+            remarks = payments ? 'Cash paid out through vouchers other than Payment vouchers.' : 'Cash received through vouchers other than Receipt vouchers.';
+            actionGuidance = 'Check voucher classification; cash movements should go through Payment/Receipt (or Contra) vouchers.';
+            for (const legs of vouchers) {
+              if (legs[0].voucherType === expected || legs[0].voucherType === 'CONTRA') continue;
+              for (const c of legs.filter((l) => isCashL(l) && l.isDebit !== payments)) {
+                push(legs, c, c.amount, counterNames(legs, payments, isCashL));
+              }
+            }
+            break;
+          }
+          case 'payments-above-10k': {
+            remarks = 'Sec 40A(3): expenditure paid in cash above ₹10,000 to a person in a day is disallowed (₹35,000 for transporters).';
+            actionGuidance = 'Pay through banking channels, or document the Rule 6DD exception that applies.';
+            for (const a of cashByPersonDay(true)) if (a.total > 10000) pushAggregate(a, 'Sec 40A(3): cash paid to one person in a day exceeds ₹10,000');
+            break;
+          }
+          case 'receipts-above-10k': {
+            remarks = 'Cash received above ₹10,000 from a person in a day (watch Sec 269SS for loans/deposits ≥ ₹20,000).';
+            actionGuidance = 'Confirm the nature of each receipt; loans and deposits must not be accepted in cash.';
+            for (const a of cashByPersonDay(false)) if (a.total > 10000) pushAggregate(a, 'Cash received from one person in a day exceeds ₹10,000');
+            break;
+          }
+          case 'receipts-above-2lakh': {
+            remarks = 'Sec 269ST: receiving ₹2,00,000 or more in cash from a person in a day attracts a penalty equal to the amount (Sec 271DA).';
+            actionGuidance = 'Stop accepting such cash receipts; accept only banking modes.';
+            for (const a of cashByPersonDay(false)) if (a.total >= 200000) pushAggregate(a, 'Sec 269ST: cash received from one person in a day ≥ ₹2,00,000');
+            break;
+          }
+          case 'capital-cash': {
+            remarks = 'Capital introduced or withdrawn in cash.';
+            actionGuidance = 'Verify the source of cash capital and keep owner confirmations on file.';
+            for (const legs of vouchers) {
+              const cashLegs = legs.filter(isCashL);
+              const capital = legs.filter((l) => k(l.ledgerId).isCapital);
+              if (cashLegs.length && capital.length) for (const c of capital) push(legs, cashLegs[0], c.amount, nameOf(c.ledgerId));
+            }
+            break;
+          }
+          default:
+            throw new BadRequestException(`Unknown cash/bank audit type '${auditTypeRaw}'.`);
         }
       }
 
-      let totalAmount = 0;
-      for (const r of rows) totalAmount += r.amount;
-
+      rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      const totalAmount = rows.reduce((s, r) => s.plus(r.amount), new Decimal(0));
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
+        companyName: company.legalName,
         reportType: auditType,
         remarks,
         actionGuidance,
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
+        fromDate: from,
+        toDate: to,
         totalCount: rows.length,
-        totalAmount: Math.round(totalAmount * 100) / 100,
+        totalAmount: r2(totalAmount),
         rows,
       };
     });
@@ -1896,97 +1704,97 @@ export class ReportsService {
 
   // =========================================================================
   // --- PAYABLES & MASTER HYGIENE SUITE ---
+  // Creditors = ledgers under Sundry Creditors (by group, not by name).
+  // Balances are credit-positive: positive = we owe the vendor.
   // =========================================================================
+
+  private async loadCreditors(qr: QueryRunner, tenantId: string, companyId: string) {
+    const groups = await loadGroupIndex(qr, tenantId, companyId);
+    const ledgers = await loadLedgers(qr, tenantId, companyId);
+    const partiesByLedger = await loadPartiesByLedger(qr, tenantId, companyId);
+    const creditors = ledgers
+      .map((l) => ({ l, kind: classifyLedger(l, groups) }))
+      .filter((x) => x.kind.isCreditor);
+    return { creditors, partiesByLedger };
+  }
 
   async getPayablesSummaryReport(
     tenantId: string,
     companyId: string,
     fromDate?: string,
     toDate?: string,
+    view: string = 'summary',
   ): Promise<PayablesSummaryReport> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const { creditors, partiesByLedger } = await this.loadCreditors(qr, tenantId, companyId);
+      const movement = await aggregateByLedger(qr, tenantId, companyId, { from, to });
 
-      // Find all Creditors / Vendor ledgers
-      const creditorLedgers = await qr.manager
-        .getRepository(LedgerOrmEntity)
-        .createQueryBuilder('l')
-        .leftJoinAndSelect('l.group', 'grp')
-        .where('l.tenant_id = :tenantId', { tenantId })
-        .andWhere('l.company_id = :companyId', { companyId })
-        .andWhere(
-          "(grp.name ILIKE '%Creditor%' OR grp.name ILIKE '%Vendor%' OR l.name ILIKE '%Supplier%' OR l.name ILIKE '%Vendor%')",
-        )
-        .getMany();
-
-      const rows: PayablesSummaryRow[] = [];
-      let totalPayable = 0;
-
-      for (const cl of creditorLedgers) {
-        const opening = Number(cl.openingBalance) || 0;
-
-        // Sum debits (payments made to vendor) and credits (bills received from vendor)
-        const entries = await qr.manager
-          .getRepository(JournalEntryOrmEntity)
-          .createQueryBuilder('je')
-          .innerJoin('je.voucher', 'v')
-          .where('je.tenant_id = :tenantId', { tenantId })
-          .andWhere('je.ledger_id = :lId', { lId: cl.id })
-          .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-          .getMany();
-
-        let periodDr = 0;
-        let periodCr = 0;
-
-        for (const je of entries) {
-          const amt = Number(je.amount) || 0;
-          if (je.entryType === 'DEBIT') {
-            periodDr += amt;
-          } else {
-            periodCr += amt;
-          }
-        }
-
-        const closing = opening - periodDr + periodCr;
-        const netDue = closing > 0 ? closing : 0;
-        totalPayable += netDue;
-
-        // Find linked party if exists
-        const party = await qr.manager
-          .getRepository(PartyOrmEntity)
-          .findOne({ where: { name: cl.name, tenantId, companyId } });
-
-        rows.push({
-          ledgerId: cl.id,
-          ledgerName: cl.name,
-          primaryGroup: cl.group?.name || 'Sundry Creditors',
-          pan: party?.pan || undefined,
-          gstin: party?.gstin || undefined,
-          openingBalance: Math.round(opening * 100) / 100,
-          debitAmount: Math.round(periodDr * 100) / 100,
-          creditAmount: Math.round(periodCr * 100) / 100,
-          closingBalance: Math.round(closing * 100) / 100,
-          netPayable: Math.round(netDue * 100) / 100,
-        });
+      // For the 'receipts' / 'non-purchase' views, the period columns only show
+      // the vouchers that view is about.
+      let viewMovement: Map<string, { dr: number; cr: number }> | undefined;
+      if (view === 'receipts' || view === 'non-purchase') {
+        const lines = await loadPostedLines(qr, tenantId, companyId, { from, to, ledgerIds: creditors.map((c) => c.l.id) });
+        const filtered = lines.filter((l) =>
+          view === 'receipts' ? l.voucherType === 'RECEIPT' : !['PURCHASE', 'PAYMENT', 'DEBIT_NOTE', 'RECEIPT'].includes(l.voucherType),
+        );
+        viewMovement = netByLedger(filtered);
       }
 
+      const rows: PayablesSummaryRow[] = [];
+      for (const { l, kind } of creditors) {
+        const mv = movement.get(l.id) || { preDr: 0, preCr: 0, dr: 0, cr: 0 };
+        const opening = -openingAsDebit(l, kind) + mv.preCr - mv.preDr;
+        const closing = opening + mv.cr - mv.dr;
+        const period = viewMovement ? viewMovement.get(l.id) : { dr: mv.dr, cr: mv.cr };
+        if (view === 'advances' && !(closing < -0.005)) continue;
+        if (viewMovement && !period) continue;
+        if (view === 'summary' && Math.abs(opening) < 0.005 && mv.dr === 0 && mv.cr === 0) continue;
+        const party = soleParty(partiesByLedger, l.id);
+        rows.push({
+          ledgerId: l.id,
+          ledgerName: party?.name || l.name,
+          primaryGroup: kind.groupName,
+          pan: party?.pan || undefined,
+          gstin: party?.gstin || undefined,
+          openingBalance: r2(opening),
+          debitAmount: r2(period?.dr || 0),
+          creditAmount: r2(period?.cr || 0),
+          closingBalance: r2(closing),
+          // Advances view: amount the vendor owes us back / must bill against.
+          netPayable: view === 'advances' ? r2(-closing) : r2(Math.max(closing, 0)),
+        });
+      }
       rows.sort((a, b) => b.netPayable - a.netPayable);
 
+      const meta: Record<string, [string, string]> = {
+        summary: ['Outstanding payable to each vendor for the period.', 'Confirm balances with vendors and plan payments.'],
+        advances: ['Vendors with a debit balance: advances paid or excess payments.', 'Obtain bills against advances or recover the excess.'],
+        receipts: ['Money received from vendors (refunds) through Receipt vouchers.', 'Adjust against outstanding bills or verify the bank credit.'],
+        'non-purchase': ['Vendor ledger entries booked through vouchers other than Purchase, Payment, Receipt or Debit Note.', 'Scrutinise journal and contra entries on vendor accounts.'],
+      };
+      const [remarks, actionGuidance] = meta[view] || meta.summary;
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
-        remarks: 'Gives birdeye view of total outstanding from each vendor.',
-        actionGuidance: 'Confirm the dues and follow up for recovery / settlement.',
-        fromDate: fromDate || 'Beginning of FY',
-        toDate: toDate || new Date().toISOString().split('T')[0],
-        totalPayable: Math.round(totalPayable * 100) / 100,
+        companyName: company.legalName,
+        remarks,
+        actionGuidance,
+        fromDate: from,
+        toDate: to,
+        totalPayable: r2(rows.reduce((s, r) => s.plus(r.netPayable), new Decimal(0))),
         totalVendors: rows.length,
         rows,
       };
     });
   }
 
+  /**
+   * Bill-wise ageing of vendor balances. Each credit to a vendor ledger is a
+   * bill; payments and debit notes settle the oldest bills first (FIFO), so the
+   * closing balance is aged by the dates of the most recent bills.
+   */
   async getPayablesAgeingReport(
     tenantId: string,
     companyId: string,
@@ -1999,30 +1807,46 @@ export class ReportsService {
     rows: PayablesAgeingRow[];
   }> {
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
-      const summary = await this.getPayablesSummaryReport(tenantId, companyId);
-      const rows: PayablesAgeingRow[] = summary.rows.map((r) => {
-        const total = r.netPayable;
-        // Age distribution simulation based on credit terms
-        return {
-          vendorId: r.ledgerId,
-          vendorName: r.ledgerName,
-          pan: r.pan,
-          gstin: r.gstin,
-          totalOutstanding: total,
-          current_0_30: Math.round(total * 0.5 * 100) / 100,
-          bracket_31_60: Math.round(total * 0.3 * 100) / 100,
-          bracket_61_90: Math.round(total * 0.15 * 100) / 100,
-          bracket_90_plus: Math.round(total * 0.05 * 100) / 100,
-        };
-      });
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const asOf = asOfDate || todayIso();
+      const { creditors, partiesByLedger } = await this.loadCreditors(qr, tenantId, companyId);
+      const lines = await loadPostedLines(qr, tenantId, companyId, { to: asOf, ledgerIds: creditors.map((c) => c.l.id) });
+
+      const rows: PayablesAgeingRow[] = [];
+      for (const { l, kind } of creditors) {
+        const own = lines.filter((x) => x.ledgerId === l.id);
+        const openingCr = -openingAsDebit(l, kind);
+        const closing = own.reduce((s, x) => s + (x.isDebit ? -x.amount : x.amount), openingCr);
+        if (closing <= 0.005) continue;
+        const bills = own.filter((x) => !x.isDebit).map((x) => ({ date: x.date, amount: x.amount }));
+        // An opening credit balance is the oldest "bill".
+        if (openingCr > 0) bills.unshift({ date: '0000-01-01', amount: openingCr });
+        const buckets = emptyBuckets();
+        for (const b of allocateOutstandingFifo(bills, closing)) {
+          if (b.outstanding <= 0) continue;
+          const age = b.date === '0000-01-01' ? Number.MAX_SAFE_INTEGER : daysBetween(b.date, asOf);
+          addToBucket(buckets, age, b.outstanding);
+        }
+        const party = soleParty(partiesByLedger, l.id);
+        rows.push({
+          vendorId: l.id,
+          vendorName: party?.name || l.name,
+          pan: party?.pan || undefined,
+          gstin: party?.gstin || undefined,
+          totalOutstanding: r2(closing),
+          current_0_30: r2(buckets.current_0_30),
+          bracket_31_60: r2(buckets.bracket_31_60),
+          bracket_61_90: r2(buckets.bracket_61_90),
+          bracket_90_plus: r2(buckets.bracket_90_plus),
+        });
+      }
+      rows.sort((a, b) => b.totalOutstanding - a.totalOutstanding);
 
       return {
         companyId,
-        companyName: summary.companyName,
-        asOfDate: asOfDate || new Date().toISOString().split('T')[0],
-        totalOutstanding: summary.totalPayable,
+        companyName: company.legalName,
+        asOfDate: asOf,
+        totalOutstanding: r2(rows.reduce((s, r) => s.plus(r.totalOutstanding), new Decimal(0))),
         rows,
       };
     });
@@ -2031,142 +1855,127 @@ export class ReportsService {
   async getLedgerHygieneReport(
     tenantId: string,
     companyId: string,
-    hygieneType: string = 'squared-off',
+    hygieneTypeRaw: string = 'squared-off',
+    fromDate?: string,
+    toDate?: string,
   ): Promise<{
     companyId: string;
     companyName: string;
     hygieneType: string;
     remarks: string;
     actionGuidance: string;
+    fromDate: string;
+    toDate: string;
     rows: LedgerHygieneRow[];
   }> {
+    const aliases: Record<string, string> = { stagnant: 'same-balance', 'negative-balance': 'negative', 'not-used': 'unused' };
+    const hygieneType = aliases[hygieneTypeRaw] || hygieneTypeRaw;
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const { company, actualTenantId } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
-      tenantId = actualTenantId;
-
+      const { company } = await this.resolveCompanyAndTenant(qr, tenantId, companyId);
+      const to = toDate || todayIso();
+      const from = fromDate || fyStartOf(to);
+      const groups = await loadGroupIndex(qr, tenantId, companyId);
+      const ledgers = await loadLedgers(qr, tenantId, companyId);
+      const kinds = new Map(ledgers.map((l) => [l.id, classifyLedger(l, groups)]));
+      const partiesByLedger = await loadPartiesByLedger(qr, tenantId, companyId);
+      const rows: LedgerHygieneRow[] = [];
       let remarks = '';
       let actionGuidance = '';
-      const rows: LedgerHygieneRow[] = [];
 
-      // Fetch all parties for KYC / PAN / GSTIN checks
       if (hygieneType === 'missing-pan' || hygieneType === 'missing-gstin') {
-        remarks =
-          hygieneType === 'missing-pan'
-            ? 'Vendors missing PAN are subject to 20% penal TDS deduction under Section 206AA.'
-            : 'Unregistered counterparties require Reverse Charge verification.';
-        actionGuidance =
-          hygieneType === 'missing-pan'
-            ? 'Obtain PAN immediately to prevent tax deduction penalties.'
-            : 'Verify RCM liability or collect GSTIN for ITC.';
+        const parties = await qr.manager.getRepository(PartyOrmEntity).find({ where: { tenantId, companyId, isActive: true } as any });
+        const ledgerOfParty = new Map<string, string>();
+        for (const [ledgerId, ps] of partiesByLedger) for (const p of ps) ledgerOfParty.set(p.id, ledgerId);
+        const groupFor = (p: PartyOrmEntity) => {
+          const lid = ledgerOfParty.get(p.id);
+          const l = lid ? ledgers.find((x) => x.id === lid) : undefined;
+          return l ? kinds.get(l.id)!.groupName : p.partyType === 'CUSTOMER' ? 'Sundry Debtors' : 'Sundry Creditors';
+        };
+        const isVendor = (p: PartyOrmEntity) => p.partyType === 'VENDOR' || p.partyType === 'BOTH';
+        const unregistered = (p: PartyOrmEntity) => ['UNREGISTERED', 'OVERSEAS'].includes(String(p.registrationType || ''));
 
-        const parties = await qr.manager.getRepository(PartyOrmEntity).find({
-          where: { tenantId, companyId },
-        });
-
-        for (const p of parties) {
-          if (hygieneType === 'missing-pan' && (!p.pan || p.pan.trim() === '')) {
-            rows.push({
-              ledgerId: p.id,
-              ledgerName: p.name,
-              groupName: p.partyType === 'VENDOR' ? 'Sundry Creditors' : 'Sundry Debtors',
-              openingBalance: 0,
-              closingBalance: 0,
-              totalDebit: 0,
-              totalCredit: 0,
-              issueType: 'PAN_MISSING',
-              description: 'Permanent Account Number (PAN) not updated in master profile',
-            });
-          } else if (
-            hygieneType === 'missing-gstin' &&
-            (!p.gstin || p.gstin.trim() === '')
-          ) {
-            rows.push({
-              ledgerId: p.id,
-              ledgerName: p.name,
-              groupName: p.partyType === 'VENDOR' ? 'Sundry Creditors' : 'Sundry Debtors',
-              openingBalance: 0,
-              closingBalance: 0,
-              totalDebit: 0,
-              totalCredit: 0,
-              issueType: 'GSTIN_MISSING',
-              description: 'GST Identification Number (GSTIN) missing or unregistered counterparty',
-            });
+        if (hygieneType === 'missing-pan') {
+          remarks = 'Vendors without a PAN: TDS must be deducted at the higher rate (20%) under Sec 206AA.';
+          actionGuidance = 'Collect PAN before the next payment to avoid higher TDS.';
+          for (const p of parties) {
+            if (isVendor(p) && !(p.pan || '').trim()) {
+              rows.push({ ledgerId: p.id, ledgerName: p.name, groupName: groupFor(p), openingBalance: 0, closingBalance: 0, totalDebit: 0, totalCredit: 0, issueType: 'PAN_MISSING', description: 'PAN not recorded in the vendor master' });
+            }
+          }
+        } else {
+          remarks = 'Registered parties without a GSTIN, and unregistered vendors whose purchases may attract reverse charge.';
+          actionGuidance = 'Collect the GSTIN (needed for ITC and B2B invoicing) or verify RCM liability for unregistered vendors.';
+          for (const p of parties) {
+            if ((p.gstin || '').trim()) continue;
+            if (!unregistered(p)) {
+              rows.push({ ledgerId: p.id, ledgerName: p.name, groupName: groupFor(p), openingBalance: 0, closingBalance: 0, totalDebit: 0, totalCredit: 0, issueType: 'GSTIN_MISSING', description: `Marked ${p.registrationType || 'registered'} but no GSTIN recorded` });
+            } else if (isVendor(p) && p.registrationType !== 'OVERSEAS') {
+              rows.push({ ledgerId: p.id, ledgerName: p.name, groupName: groupFor(p), openingBalance: 0, closingBalance: 0, totalDebit: 0, totalCredit: 0, issueType: 'GSTIN_MISSING', description: 'Unregistered vendor - verify reverse-charge applicability' });
+            }
           }
         }
       } else {
-        // Fetch all chart of account ledgers
-        const ledgers = await qr.manager
-          .getRepository(LedgerOrmEntity)
-          .createQueryBuilder('l')
-          .leftJoinAndSelect('l.group', 'grp')
-          .where('l.tenant_id = :tenantId', { tenantId })
-          .andWhere('l.company_id = :companyId', { companyId })
-          .getMany();
+        const movement = await aggregateByLedger(qr, tenantId, companyId, { from, to });
+        const everUsed = new Set<string>(
+          (await qr.query(
+            `SELECT DISTINCT je.ledger_id AS "ledgerId" FROM journal_entries je JOIN vouchers v ON v.id = je.voucher_id
+              WHERE je.tenant_id = $1 AND v.company_id = $2 AND ${bookedSql('v')}`,
+            [tenantId, companyId],
+          )).map((r: any) => r.ledgerId),
+        );
+        const meta: Record<string, [string, string]> = {
+          'squared-off': ['Accounts with activity in the period and a zero closing balance.', 'Send balance confirmations and archive settled accounts.'],
+          'same-balance': ['Balance-sheet accounts carrying a balance with no entries during the period.', 'Review for long-pending dues, disputes or write-backs.'],
+          unused: ['Ledgers with no entries ever and no opening balance.', 'Deactivate unused or duplicate ledgers.'],
+          negative: ['Expense ledgers with a credit (negative) balance.', 'Check for misclassified receipts or reversals posted twice.'],
+        };
+        if (!meta[hygieneType]) throw new BadRequestException(`Unknown ledger hygiene type '${hygieneTypeRaw}'.`);
+        [remarks, actionGuidance] = meta[hygieneType];
 
         for (const l of ledgers) {
-          const opening = Number(l.openingBalance) || 0;
-
-          const entries = await qr.manager
-            .getRepository(JournalEntryOrmEntity)
-            .createQueryBuilder('je')
-            .innerJoin('je.voucher', 'v')
-            .where('je.tenant_id = :tenantId', { tenantId })
-            .andWhere('je.ledger_id = :lId', { lId: l.id })
-            .andWhere('v.status != :cancelled', { cancelled: 'CANCELLED' })
-            .getMany();
-
-          let totalDr = 0;
-          let totalCr = 0;
-          for (const je of entries) {
-            const amt = Number(je.amount) || 0;
-            if (je.entryType === 'DEBIT') totalDr += amt;
-            else totalCr += amt;
-          }
-
-          const closing = opening + totalDr - totalCr;
-
-          if (hygieneType === 'squared-off') {
-            remarks = 'Accounts with zero closing balance.';
-            actionGuidance = 'Send balance confirmation for audit archiving.';
-            if (Math.abs(closing) < 0.01 && (totalDr > 0 || totalCr > 0)) {
-              rows.push({
-                ledgerId: l.id,
-                ledgerName: l.name,
-                groupName: l.group?.name || 'General',
-                openingBalance: opening,
-                closingBalance: 0,
-                totalDebit: Math.round(totalDr * 100) / 100,
-                totalCredit: Math.round(totalCr * 100) / 100,
-                issueType: 'SQUARED_OFF',
-                description: 'Fully squared-off account with net zero closing balance',
-              });
-            }
-          } else if (hygieneType === 'stagnant') {
-            remarks = 'Dormant accounts with no transactions during the period.';
-            actionGuidance = 'Review for write-backs or long-term pending dues.';
-            if (totalDr === 0 && totalCr === 0 && Math.abs(opening) > 0) {
-              rows.push({
-                ledgerId: l.id,
-                ledgerName: l.name,
-                groupName: l.group?.name || 'General',
-                openingBalance: opening,
-                closingBalance: opening,
-                totalDebit: 0,
-                totalCredit: 0,
-                issueType: 'NO_MOVEMENT',
-                description: 'Static account balance with zero vouchers booked in FY',
-              });
-            }
+          const kind = kinds.get(l.id)!;
+          const mv = movement.get(l.id) || { preDr: 0, preCr: 0, dr: 0, cr: 0 };
+          const debitNature = kind.nature === 'ASSET' || kind.nature === 'EXPENSE';
+          const s = debitNature ? 1 : -1; // show balances in the ledger's natural sign
+          const openingDr = openingAsDebit(l, kind) + mv.preDr - mv.preCr;
+          const closingDr = openingDr + mv.dr - mv.cr;
+          const base = {
+            ledgerId: l.id,
+            ledgerName: l.name,
+            groupName: kind.groupName,
+            openingBalance: r2(openingDr * s),
+            closingBalance: r2(closingDr * s),
+            totalDebit: r2(mv.dr),
+            totalCredit: r2(mv.cr),
+          };
+          const moved = mv.dr > 0 || mv.cr > 0;
+          if (hygieneType === 'squared-off' && moved && Math.abs(closingDr) < 0.005) {
+            rows.push({ ...base, issueType: 'SQUARED_OFF', description: 'Settled during the period - closing balance is zero' });
+          } else if (
+            hygieneType === 'same-balance' &&
+            !moved &&
+            Math.abs(openingDr) >= 0.005 &&
+            // Income/expense ledgers start each year afresh; only balance-sheet accounts can be "stuck".
+            ['ASSET', 'LIABILITY', 'EQUITY'].includes(kind.nature)
+          ) {
+            rows.push({ ...base, issueType: 'NO_MOVEMENT', description: 'Balance unchanged - no entries in the period' });
+          } else if (hygieneType === 'unused' && !everUsed.has(l.id) && Math.abs(l.openingBalance) < 0.005) {
+            rows.push({ ...base, issueType: 'NOT_USED', description: 'Never used in any voucher' });
+          } else if (hygieneType === 'negative' && kind.isExpense && closingDr < -0.005) {
+            rows.push({ ...base, issueType: 'NEGATIVE_BALANCE', description: 'Expense ledger shows a credit balance' });
           }
         }
       }
 
+      rows.sort((a, b) => a.ledgerName.localeCompare(b.ledgerName));
       return {
         companyId,
-        companyName: company?.legalName || 'Antigravity Enterprise',
+        companyName: company.legalName,
         hygieneType,
         remarks,
         actionGuidance,
+        fromDate: from,
+        toDate: to,
         rows,
       };
     });
