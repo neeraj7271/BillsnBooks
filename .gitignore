@@ -62,3 +62,15 @@ docs/test-plan/TEST-ACCOUNT.local.md
 docs/ui-audit/
 docs/ui-review-*/
 docs/vault-screens/
+
+# Generated test output (never commit)
+tests/e2e/journeys/traces/
+tests/e2e/screencasts/
+
+# Screenshots / exported PDFs used for reviews
+docs/practice-v2-screens/
+docs/practice-screens/
+docs/report-pdfs/
+
+# Scratch work
+scratch/
