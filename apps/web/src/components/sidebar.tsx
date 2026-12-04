@@ -32,6 +32,11 @@ import {
   Landmark,
   FileText,
   Sparkles,
+  LifeBuoy,
+  Inbox,
+  Shield,
+  Activity,
+  History,
 } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
@@ -76,6 +81,23 @@ export function Sidebar({
     return () => window.removeEventListener('practice-mode-changed', handler);
   }, []);
   const [tallyOnline, setTallyOnline] = useState<boolean>(true);
+  const [isPlatformStaff, setIsPlatformStaff] = useState(false);
+  const [supportUnread, setSupportUnread] = useState(0);
+
+  useEffect(() => {
+    apiClient
+      .getCurrentUser()
+      .then((u) => setIsPlatformStaff(u?.role === 'SUPER_ADMIN'))
+      .catch(() => setIsPlatformStaff(false));
+  }, []);
+
+  // Refreshed on navigation, so a reply shows up without a full reload.
+  useEffect(() => {
+    apiClient
+      .getSupportUnreadCount()
+      .then((r) => setSupportUnread(r?.unread || 0))
+      .catch(() => setSupportUnread(0));
+  }, [pathname]);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -132,6 +154,7 @@ export function Sidebar({
           items: [
             { label: 'Home', href: '/', icon: Layers },
             { label: 'Invoices', href: '/invoices', icon: FileText },
+            { label: 'Purchases', href: '/purchases', icon: Receipt },
             { label: 'Parties', href: '/parties', icon: Users },
             { label: 'Items', href: '/items', icon: Boxes },
             { label: 'Imports', href: '/imports', icon: FileSpreadsheet },
@@ -148,6 +171,7 @@ export function Sidebar({
             { label: 'Companies', href: '/settings/companies', icon: Building2 },
             { label: 'Branding', href: '/settings/invoice-branding', icon: Sparkles },
             { label: 'Numbering', href: '/settings/numbering', icon: Hash },
+            { label: 'Plan & Billing', href: '/settings/billing', icon: CreditCard },
           ],
         },
       ]
@@ -157,6 +181,7 @@ export function Sidebar({
           items: [
             { label: 'Home', href: '/', icon: Layers },
             { label: 'Invoices', href: '/invoices', icon: FileText },
+            { label: 'Purchases', href: '/purchases', icon: Receipt },
             { label: 'Parties', href: '/parties', icon: Users },
             { label: 'Items', href: '/items', icon: Boxes },
             { label: 'Imports', href: '/imports', icon: FileSpreadsheet },
@@ -166,8 +191,6 @@ export function Sidebar({
           title: 'Money',
           items: [
             { label: 'Vouchers', href: '/vouchers', icon: ArrowRightLeft },
-            { label: 'Banking', href: '/banking', icon: Landmark },
-            { label: 'Discovery', href: '/banking/discovery', icon: Compass },
             { label: 'Payment Links', href: '/collections/payment-links', icon: CreditCard },
             { label: 'Ageing', href: '/collections/ageing', icon: Receipt },
             { label: 'Recurring', href: '/collections/recurring', icon: CalendarClock },
@@ -177,6 +200,7 @@ export function Sidebar({
           title: 'Reports',
           items: [
             { label: 'Reports', href: '/reports', icon: BarChart3 },
+            { label: 'GST Returns', href: '/reports/gst', icon: FileText },
             { label: 'Trial Balance', href: '/reports/trial-balance', icon: Scale },
             { label: 'P&L', href: '/reports/profit-and-loss', icon: PieChart },
             { label: 'Balance Sheet', href: '/reports/balance-sheet', icon: BookOpen },
@@ -217,6 +241,7 @@ export function Sidebar({
             { label: 'Branding', href: '/settings/invoice-branding', icon: Sparkles },
             { label: 'Numbering', href: '/settings/numbering', icon: Hash },
             { label: 'Notifications', href: '/settings/notifications', icon: Bell },
+            { label: 'Plan & Billing', href: '/settings/billing', icon: CreditCard },
             ...(tallyEnabled
               ? [{ label: 'Tally', href: '/settings/tally', icon: Server, badge: tallyOnline ? 'Online' : 'Offline' }]
               : []),
@@ -224,8 +249,20 @@ export function Sidebar({
         },
       ];
 
+  navSections.push({
+    title: 'Help',
+    items: [
+      {
+        label: 'Help & Support',
+        href: '/support',
+        icon: LifeBuoy,
+        ...(supportUnread ? { badge: `${supportUnread} new` } : {}),
+      },
+    ],
+  });
+
   const isActive = (href: string) => {
-    if (href === '/') return pathname === '/';
+    if (href === '/') return pathname === href;
     return pathname === href || pathname.startsWith(`${href}/`);
   };
 

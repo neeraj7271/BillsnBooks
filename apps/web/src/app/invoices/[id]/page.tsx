@@ -1,14 +1,16 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { Clock, FileText, Edit, CheckCircle2, Printer, Sliders } from 'lucide-react';
-import { Button, ConfirmDialog, LoadingState } from '@platform/ui';
+import { Button, ConfirmDialog, LoadingState, toast } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { InvoiceHeaderBar } from './invoice-header-bar';
 import { InvoiceCustomizerDialog } from './invoice-customizer-dialog';
+import { RaiseNoteDialog } from '../raise-note-dialog';
+import { ShareInvoiceDialog } from './share-invoice-dialog';
 import {
   type InvoiceTemplateId,
   TallyClassicTemplate,
@@ -18,12 +20,14 @@ import {
 
 export default function InvoiceDetailsPage() {
   const params = useParams();
+  const router = useRouter();
   const invoiceId = params.id as string;
   const { activeCompanyId, setActiveCompanyId } = useCompany();
 
   const [invoice, setInvoice] = useState<any>(null);
   const [company, setCompany] = useState<any>(null);
   const [settings, setSettings] = useState<Record<string, any>>({});
+  const [shareOpen, setShareOpen] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<InvoiceTemplateId>('TALLY_CLASSIC');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -33,6 +37,9 @@ export default function InvoiceDetailsPage() {
   const [customizerOpen, setCustomizerOpen] = useState(false);
   // Cancel Dialog
   const [cancelOpen, setCancelOpen] = useState(false);
+  // Raise Note Dialog
+  const [noteDialogOpen, setNoteDialogOpen] = useState(false);
+  const [noteDialogType, setNoteDialogType] = useState<'CREDIT_NOTE' | 'DEBIT_NOTE'>('CREDIT_NOTE');
 
   useEffect(() => {
     try {
@@ -57,10 +64,17 @@ export default function InvoiceDetailsPage() {
   const handlePrint = () => {
     const originalTitle = document.title;
     document.title = invoice?.invoiceNumber || 'Invoice';
-    window.print();
+    const mainEl = document.getElementById('main-content');
+    const prevScrollTop = mainEl?.scrollTop ?? 0;
+    if (mainEl) mainEl.scrollTop = 0;
+    window.scrollTo(0, 0);
     setTimeout(() => {
-      document.title = originalTitle;
-    }, 1500);
+      window.print();
+      setTimeout(() => {
+        document.title = originalTitle;
+        if (mainEl && prevScrollTop > 0) mainEl.scrollTop = prevScrollTop;
+      }, 1500);
+    }, 50);
   };
 
   useEffect(() => {
@@ -158,6 +172,20 @@ export default function InvoiceDetailsPage() {
     }
   };
 
+  const handleConvert = async () => {
+    setActionLoading(true);
+    try {
+      const targetCompanyId = invoice?.companyId || activeCompanyId;
+      const converted = await apiClient.convertToTaxInvoice(targetCompanyId, invoiceId);
+      toast.success(`Converted to ${converted.invoiceNumber} and posted to ledger.`);
+      await loadInvoice();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Conversion failed');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleConfirmCancel = async (reason?: string) => {
     setActionLoading(true);
     try {
@@ -204,8 +232,22 @@ export default function InvoiceDetailsPage() {
           onPrint={handlePrint}
           onTriggerCancel={() => setCancelOpen(true)}
           onOpenCustomizer={() => setCustomizerOpen(true)}
+          onConvert={handleConvert}
+          onShare={() => setShareOpen(true)}
+          onRaiseNote={(type) => {
+            setNoteDialogType(type);
+            setNoteDialogOpen(true);
+          }}
         />
       </div>
+
+      <ShareInvoiceDialog
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+        companyId={invoice.companyId || activeCompanyId}
+        invoice={invoice}
+        templateId={selectedTemplate}
+      />
 
       {invoice.status === 'DRAFT' && (
         <div className="no-print print:hidden p-4 rounded-xl bg-brand-subtle border border-subtle flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 shadow-card">
@@ -249,7 +291,7 @@ export default function InvoiceDetailsPage() {
       )}
 
       {/* Real A4 Print Preview Canvas / Desk Mat */}
-      <div className="preview-stage-mat relative rounded-2xl bg-surface-sunken p-3 sm:p-6 md:p-10 shadow-inner flex flex-col items-center overflow-x-auto print:p-0 print:m-0 print:border-none print:bg-transparent print:shadow-none print:block">
+      <div className="preview-stage-mat relative rounded-2xl bg-surface-sunken p-3 sm:p-6 md:p-10 shadow-inner flex flex-col items-center overflow-x-auto print:overflow-visible print:static print:p-0 print:m-0 print:border-none print:bg-transparent print:shadow-none print:block">
         {/* Document Preview Inspector / Header Strip */}
         <div className="no-print w-full max-w-[210mm] mb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs text-secondary print:hidden select-none px-1">
           <div className="flex items-center gap-2.5 flex-wrap">
@@ -334,6 +376,18 @@ export default function InvoiceDetailsPage() {
         promptPlaceholder="e.g. Order cancelled prior to dispatch / Rate calculation error"
         loading={actionLoading}
         onConfirm={handleConfirmCancel}
+      />
+
+      <RaiseNoteDialog
+        open={noteDialogOpen}
+        onOpenChange={setNoteDialogOpen}
+        defaultNoteType={noteDialogType}
+        defaultVoucherId={invoice.voucherId}
+        onSuccess={(created) => {
+          if (created?.id) {
+            router.push(`/invoices/${created.id}`);
+          }
+        }}
       />
     </div>
   );

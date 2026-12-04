@@ -104,12 +104,27 @@ export function Step2Mapping({ importType, detectedHeaders, sampleRows, mapping,
   ];
 
   const blocked = missing.length > 0 || duplicates.length > 0;
+  const mappedCount = Object.values(mapping).filter(Boolean).length;
+  const recommendedMissing = isBank
+    ? []
+    : [
+        { key: 'partyGstin', label: 'Party GSTIN' },
+        { key: 'placeOfSupply', label: 'Place of Supply' },
+        { key: 'hsnCode', label: 'HSN / SAC' },
+      ].filter((f) => !Object.values(mapping).includes(f.key));
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Step 2: Map Columns</CardTitle>
-        <CardDescription>Tell us which column holds which field. Sample values from your file are shown under each column name.</CardDescription>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle>Step 2: Map Columns</CardTitle>
+            <CardDescription>Tell us which column holds which field. Sample values from your file are shown under each column name.</CardDescription>
+          </div>
+          <Badge variant="neutral" size="sm">
+            {mappedCount} of {detectedHeaders.length} columns mapped
+          </Badge>
+        </div>
       </CardHeader>
 
       <CardContent className="space-y-4">
@@ -117,6 +132,11 @@ export function Step2Mapping({ importType, detectedHeaders, sampleRows, mapping,
           <div role="alert" className="p-3 rounded-xl bg-status-warning-subtle border border-subtle text-xs text-status-warning-text space-y-1">
             {missing.length > 0 && <div>Map these required fields: {missing.join(', ')}.</div>}
             {duplicates.length > 0 && <div>Each field can be mapped to only one column: {duplicates.join(', ')}.</div>}
+          </div>
+        )}
+        {!blocked && recommendedMissing.length > 0 && (
+          <div className="p-3 rounded-xl bg-status-info-subtle/50 border border-subtle text-xs text-status-info-text">
+            Optional GST tip: mapping <strong>{recommendedMissing.map((f) => f.label).join(', ')}</strong> improves automatic GSTIN &amp; Place of Supply validation.
           </div>
         )}
         <DataTable

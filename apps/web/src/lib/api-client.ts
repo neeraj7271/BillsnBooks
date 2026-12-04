@@ -26,35 +26,59 @@ export function getActiveCompanyId(): string {
   return DEFAULT_COMPANY_ID;
 }
 
-// De-duplicates concurrent refreshes: all 401s share one in-flight refresh call.
-let refreshPromise: Promise<string | null> | null = null;
+// Tokens live in httpOnly cookies set by the API, so page scripts can't read
+// them. localStorage only keeps a non-secret "signed in" marker for routing.
+const SESSION_MARKER = 'antigravity_session';
+const LEGACY_TOKEN_KEYS = ['antigravity_access_token', 'antigravity_refresh_token'];
 
-async function refreshAccessToken(): Promise<string | null> {
-  if (typeof window === 'undefined') return null;
-  const refreshToken = localStorage.getItem('antigravity_refresh_token');
-  if (!refreshToken) return null;
+/** Headers every API call carries: cookie-mode auth plus the CSRF header the API requires. */
+export const API_AUTH_HEADERS: Record<string, string> = {
+  'x-requested-with': 'BillsnBooks',
+  'x-auth-mode': 'cookie',
+};
+
+/** Call after a successful login / signup / invite acceptance. */
+export function markSignedIn(): void {
+  if (typeof window === 'undefined') return;
+  localStorage.setItem(SESSION_MARKER, '1');
+  for (const k of LEGACY_TOKEN_KEYS) localStorage.removeItem(k);
+}
+
+export function isSignedIn(): boolean {
+  if (typeof window === 'undefined') return false;
+  return localStorage.getItem(SESSION_MARKER) === '1';
+}
+
+export function clearSignedIn(): void {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem(SESSION_MARKER);
+  for (const k of LEGACY_TOKEN_KEYS) localStorage.removeItem(k);
+}
+
+/** fetch() against the API with the session cookie and CSRF header attached. */
+export function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  for (const [k, v] of Object.entries(API_AUTH_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  const url = /^https?:\/\//.test(path) ? path : `${API_BASE_URL}${path}`;
+  return fetch(url, { ...init, headers, credentials: 'include' });
+}
+
+// De-duplicates concurrent refreshes: all 401s share one in-flight refresh call.
+let refreshPromise: Promise<boolean> | null = null;
+
+async function refreshSession(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
 
   if (!refreshPromise) {
     refreshPromise = (async () => {
       try {
-        const res = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refreshToken }),
-        });
-        if (!res.ok) return null;
-        const json = await res.json().catch(() => null);
-        const tokens = json?.data?.tokens ?? json?.tokens;
-        if (tokens?.accessToken) {
-          localStorage.setItem('antigravity_access_token', tokens.accessToken);
-          if (tokens.refreshToken) {
-            localStorage.setItem('antigravity_refresh_token', tokens.refreshToken);
-          }
-          return tokens.accessToken as string;
-        }
-        return null;
+        // The refresh token is an httpOnly cookie scoped to /v1/auth.
+        const res = await apiFetch('/v1/auth/refresh', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } });
+        return res.ok;
       } catch {
-        return null;
+        return false;
       } finally {
         // Cleared on next tick so concurrent callers reuse this result first.
         setTimeout(() => {
@@ -68,26 +92,18 @@ async function refreshAccessToken(): Promise<string | null> {
 
 function clearSessionAndRedirect() {
   if (typeof window === 'undefined') return;
-  localStorage.removeItem('antigravity_access_token');
-  localStorage.removeItem('antigravity_refresh_token');
+  clearSignedIn();
   if (!window.location.pathname.startsWith('/auth')) {
     window.location.href = '/auth/login';
   }
 }
 
-function buildHeaders(options: RequestInit, accessTokenOverride?: string): Headers {
+function buildHeaders(options: RequestInit): Headers {
   const headers = new Headers(options.headers || {});
 
   const tenantId = getActiveTenantId();
   if (tenantId && !headers.has('x-tenant-id')) {
     headers.set('x-tenant-id', tenantId);
-  }
-
-  if (typeof window !== 'undefined') {
-    const token = accessTokenOverride || localStorage.getItem('antigravity_access_token');
-    if (token) {
-      headers.set('authorization', `Bearer ${token}`);
-    }
   }
 
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
@@ -97,19 +113,15 @@ function buildHeaders(options: RequestInit, accessTokenOverride?: string): Heade
 }
 
 async function fetchWithAuth(path: string, options: RequestInit = {}): Promise<Response> {
-  const url = `${API_BASE_URL}${path}`;
   const isAuthEndpoint = path.startsWith('/v1/auth/');
 
-  let response = await fetch(url, { ...options, headers: buildHeaders(options) });
+  let response = await apiFetch(path, { ...options, headers: buildHeaders(options) });
 
-  // Transparently refresh an expired access token once, then retry.
+  // Transparently refresh an expired access cookie once, then retry.
   if (response.status === 401 && !isAuthEndpoint && typeof window !== 'undefined') {
-    const newToken = await refreshAccessToken();
-    if (newToken) {
-      response = await fetch(url, {
-        ...options,
-        headers: buildHeaders(options, newToken),
-      });
+    const refreshed = await refreshSession();
+    if (refreshed) {
+      response = await apiFetch(path, { ...options, headers: buildHeaders(options) });
     }
     if (response.status === 401) {
       clearSessionAndRedirect();
@@ -172,6 +184,42 @@ export const apiClient = {
     } catch {
       // Best-effort server-side revocation; local tokens are cleared by caller.
     }
+  },
+
+  // Subscription & billing
+  async getBillingCatalog() {
+    return request<BillingCatalog>('/v1/billing/catalog');
+  },
+
+  async getSubscription() {
+    return request<SubscriptionView>('/v1/billing/subscription');
+  },
+
+  async createBillingCheckout(body: {
+    planCode: string;
+    billingCycle: 'MONTHLY' | 'YEARLY';
+    billingName: string;
+    phone: string;
+    gstin?: string;
+    stateCode?: string;
+  }) {
+    return request<{
+      orderId: string;
+      paymentSessionId: string;
+      cashfreeMode: 'sandbox' | 'production';
+      amount: { taxablePaise: number; taxPaise: number; totalPaise: number };
+    }>('/v1/billing/checkout', { method: 'POST', body: JSON.stringify(body) });
+  },
+
+  async verifyBillingOrder(orderId: string) {
+    return request<{ status: 'PAID' | 'PENDING' | 'EXPIRED'; alreadyApplied: boolean }>(
+      `/v1/billing/orders/${encodeURIComponent(orderId)}/verify`,
+      { method: 'POST' },
+    );
+  },
+
+  async getBillingInvoices() {
+    return request<BillingInvoice[]>('/v1/billing/invoices');
   },
 
   // System Health
@@ -288,6 +336,71 @@ export const apiClient = {
     });
   },
 
+  async listMappingRules(
+    companyId: string = getActiveCompanyId(),
+    scope?: string,
+    status?: string,
+  ) {
+    const params = new URLSearchParams();
+    if (scope) params.set('scope', scope);
+    if (status) params.set('status', status);
+    const qs = params.toString();
+    return request<any[]>(`/v1/companies/${companyId}/rules${qs ? `?${qs}` : ''}`);
+  },
+
+  async createMappingRule(
+    companyId: string = getActiveCompanyId(),
+    payload: {
+      scope: string;
+      fieldType?: string;
+      matchType?: 'exact_norm' | 'contains' | 'regex';
+      sourceText: string;
+      conditions?: Record<string, any>;
+      actions: Record<string, any>;
+      priority?: number;
+    },
+  ) {
+    return request<any>(`/v1/companies/${companyId}/rules`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateMappingRule(
+    companyId: string = getActiveCompanyId(),
+    ruleId: string,
+    payload: Record<string, any>,
+  ) {
+    return request<any>(`/v1/companies/${companyId}/rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteMappingRule(companyId: string = getActiveCompanyId(), ruleId: string) {
+    return request<any>(`/v1/companies/${companyId}/rules/${ruleId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async createMappingRulesBulk(
+    companyId: string = getActiveCompanyId(),
+    rules: Array<{
+      scope: string;
+      fieldType?: string;
+      matchType?: 'exact_norm' | 'contains' | 'regex';
+      sourceText: string;
+      conditions?: Record<string, any>;
+      actions: Record<string, any>;
+      priority?: number;
+    }>,
+  ) {
+    return request<any[]>(`/v1/companies/${companyId}/rules/bulk`, {
+      method: 'POST',
+      body: JSON.stringify({ rules }),
+    });
+  },
+
   async scanImportMasters(companyId: string = getActiveCompanyId(), batchId: string) {
     return request<{
       hasMissingMasters: boolean;
@@ -342,6 +455,37 @@ export const apiClient = {
     return request<{ deleted: boolean }>(`/v1/companies/${companyId}/imports/${batchId}`, { method: 'DELETE' });
   },
 
+  async parseMastersFile(
+    companyId: string = getActiveCompanyId(),
+    file: File,
+    masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER',
+  ) {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('masterType', masterType);
+    return request<{ rows: Record<string, any>[]; totalParsed: number }>(
+      `/v1/companies/${companyId}/imports/parse-masters`,
+      { method: 'POST', body: fd },
+    );
+  },
+
+  async importMastersFile(
+    companyId: string = getActiveCompanyId(),
+    file: File,
+    masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER',
+  ) {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('masterType', masterType);
+    return request<{
+      masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER';
+      totalParsed: number;
+      createdParties: number;
+      createdItems: number;
+      skipped: string[];
+    }>(`/v1/companies/${companyId}/imports/import-masters`, { method: 'POST', body: fd });
+  },
+
   async downloadImportTemplate(type: string, companyId: string = getActiveCompanyId()) {
     const res = await fetchWithAuth(`/v1/companies/${companyId}/imports/templates/${type}`);
     if (!res.ok) throw new Error(`Failed to download template: ${res.status} ${res.statusText}`);
@@ -360,6 +504,36 @@ export const apiClient = {
     return request<{ batch: any; postedCount: number; failedCount?: number; failures?: { rowId: string; rowIndex: number; error: string }[] }>(`/v1/companies/${companyId}/imports/${batchId}/post`, {
       method: 'POST',
     });
+  },
+
+  async downloadMissingLedgersTemplate(companyId: string = getActiveCompanyId(), batchId: string) {
+    const res = await fetchWithAuth(`/v1/companies/${companyId}/imports/${batchId}/missing-ledgers-template`);
+    if (!res.ok) throw new Error(`Failed to download template: ${res.status} ${res.statusText}`);
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = `missing-parties-ledgers-${batchId.slice(0, 8)}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(blobUrl);
+  },
+
+  async parseBulkLedgersFile(
+    companyId: string = getActiveCompanyId(),
+    batchId: string,
+    file: File,
+  ) {
+    const formData = new FormData();
+    formData.append('file', file);
+    return request<{ items: any[]; totalParsed: number }>(
+      `/v1/companies/${companyId}/imports/${batchId}/parse-bulk-ledgers`,
+      {
+        method: 'POST',
+        body: formData,
+      },
+    );
   },
 
   // Banking & BRS
@@ -458,8 +632,14 @@ export const apiClient = {
   },
 
   // Companies & Branches
-  async listCompanies() {
-    return request<any[]>('/v1/companies');
+  async listCompanies(params?: { search?: string; page?: number; limit?: number; paginated?: boolean }): Promise<any> {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.page !== undefined) qs.set('page', String(params.page));
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.paginated) qs.set('paginated', 'true');
+    const q = qs.toString();
+    return request<any>(`/v1/companies${q ? `?${q}` : ''}`);
   },
 
   async getCompany(companyId: string) {
@@ -741,6 +921,46 @@ export const apiClient = {
     return request<any>(`/v1/companies/${companyId}/reports/balance-sheet${q}`);
   },
 
+  async getGstr1Report(companyId: string = getActiveCompanyId(), fromDate?: string, toDate?: string) {
+    const q = new URLSearchParams();
+    if (fromDate) q.set('fromDate', fromDate);
+    if (toDate) q.set('toDate', toDate);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return request<any>(`/v1/companies/${companyId}/reports/gst/gstr1${qs}`);
+  },
+
+  async getGstr3bReport(companyId: string = getActiveCompanyId(), fromDate?: string, toDate?: string) {
+    const q = new URLSearchParams();
+    if (fromDate) q.set('fromDate', fromDate);
+    if (toDate) q.set('toDate', toDate);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return request<any>(`/v1/companies/${companyId}/reports/gst/gstr3b${qs}`);
+  },
+
+  async downloadGstr1Json(companyId: string = getActiveCompanyId(), fromDate?: string, toDate?: string) {
+    const q = new URLSearchParams();
+    if (fromDate) q.set('fromDate', fromDate);
+    if (toDate) q.set('toDate', toDate);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    const res = await fetchWithAuth(`/v1/companies/${companyId}/reports/gst/gstr1/json${qs}`);
+    if (!res.ok) {
+      throw new Error(`Failed to export GSTR-1 JSON (${res.status})`);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || `GSTR1_${fromDate || 'export'}.json`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return filename;
+  },
+
   // Parties (Customers & Vendors)
   async listParties(companyId: string = getActiveCompanyId(), partyType?: string) {
     const q = partyType ? `?partyType=${partyType}` : '';
@@ -877,9 +1097,31 @@ export const apiClient = {
     });
   },
 
-  async convertToTaxInvoice(companyId: string = getActiveCompanyId(), invoiceId: string) {
+  async previewInvoiceConversion(companyId: string = getActiveCompanyId(), invoiceId: string) {
+    return request<any>(`/v1/companies/${companyId}/invoices/${invoiceId}/convert-preview`);
+  },
+
+  async checkInvoiceNumbers(
+    companyId: string = getActiveCompanyId(),
+    params: { billNumber?: string; voucherNumber?: string; financialYearId?: string },
+  ) {
+    const sp = new URLSearchParams();
+    if (params.billNumber) sp.set('billNumber', params.billNumber);
+    if (params.voucherNumber) sp.set('voucherNumber', params.voucherNumber);
+    if (params.financialYearId) sp.set('financialYearId', params.financialYearId);
+    return request<{ billNumberAvailable: boolean; voucherNumberAvailable: boolean }>(
+      `/v1/companies/${companyId}/invoices/check-number?${sp.toString()}`,
+    );
+  },
+
+  async convertToTaxInvoice(
+    companyId: string = getActiveCompanyId(),
+    invoiceId: string,
+    options?: { billNumber?: string; voucherNumber?: string; billDate?: string },
+  ) {
     return request<any>(`/v1/companies/${companyId}/invoices/${invoiceId}/convert-to-tax-invoice`, {
       method: 'POST',
+      ...(options ? { body: JSON.stringify(options) } : {}),
     });
   },
 
@@ -905,6 +1147,33 @@ export const apiClient = {
     });
   },
 
+  // Credit Notes & Debit Notes (Section 34)
+  async listNoteSources(
+    companyId: string = getActiveCompanyId(),
+    params: {
+      noteType: 'CREDIT_NOTE' | 'DEBIT_NOTE';
+      partyId?: string;
+      search?: string;
+      voucherId?: string;
+      limit?: number;
+    },
+  ) {
+    const sp = new URLSearchParams();
+    sp.set('noteType', params.noteType);
+    if (params.partyId) sp.set('partyId', params.partyId);
+    if (params.search) sp.set('search', params.search);
+    if (params.voucherId) sp.set('voucherId', params.voucherId);
+    if (params.limit) sp.set('limit', String(params.limit));
+    return request<any[]>(`/v1/companies/${companyId}/notes/sources?${sp.toString()}`);
+  },
+
+  async createNote(companyId: string = getActiveCompanyId(), data: any) {
+    return request<any>(`/v1/companies/${companyId}/notes`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
   // Notifications
   async listNotifications(limit: number = 20) {
     return request<any[]>(`/v1/notifications?limit=${limit}`);
@@ -923,8 +1192,14 @@ export const apiClient = {
   },
 
   // Phase 5: Practice Management & Client Portal
-  async listPracticeClients() {
-    return request<any[]>('/v1/practice/clients');
+  async listPracticeClients(params?: { search?: string; page?: number; limit?: number; paginated?: boolean }): Promise<any> {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.page !== undefined) qs.set('page', String(params.page));
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.paginated) qs.set('paginated', 'true');
+    const q = qs.toString();
+    return request<any>(`/v1/practice/clients${q ? `?${q}` : ''}`);
   },
 
   async createPracticeClient(dto: {
@@ -1010,14 +1285,7 @@ export const apiClient = {
   },
 
   async fetchProtectedBlob(path: string): Promise<{ blob: Blob; contentType: string; sha256?: string }> {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
-    const tenantId = getActiveTenantId();
-    const res = await fetch(`${API_BASE_URL}${path}`, {
-      headers: {
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ...(tenantId ? { 'x-tenant-id': tenantId } : {}),
-      },
-    });
+    const res = await fetchWithAuth(path);
     if (!res.ok) {
       const errJson = await res.json().catch(() => null);
       throw new Error(errJson?.message || `Download failed (${res.status})`);
@@ -1101,6 +1369,20 @@ export const apiClient = {
     return request<any>(`/v1/practice/documents/files/${fileId}`, {
       method: 'DELETE',
     });
+  },
+
+  async listRecentlyDeletedVaultFiles(clientId?: string) {
+    const q = clientId ? `?clientId=${encodeURIComponent(clientId)}` : '';
+    return request<RecentlyDeletedFile[]>(`/v1/practice/vault/recently-deleted${q}`);
+  },
+
+  async restoreDeletedVaultFile(fileId: string) {
+    return request<any>(`/v1/practice/documents/files/${fileId}/restore-deleted`, { method: 'POST' });
+  },
+
+  /** Business accounts: get (or create) the vault for one of their own companies. */
+  async ensureCompanyVault(companyId: string) {
+    return request<{ clientId: string }>(`/v1/practice/vault/companies/${companyId}`, { method: 'POST' });
   },
 
   async uploadBrandingAsset(companyId: string, key: string, file: File) {
@@ -1378,10 +1660,7 @@ export const apiClient = {
   },
 
   async getProposalPdfBlob(id: string): Promise<Blob> {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
-    const res = await fetch(`${API_BASE_URL}/v1/practice/proposals/${id}/pdf`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const res = await fetchWithAuth(`/v1/practice/proposals/${id}/pdf`);
     if (!res.ok) throw new Error('Failed to generate proposal PDF');
     return await res.blob();
   },
@@ -2018,24 +2297,17 @@ export const apiClient = {
     if (fromDate) q.append('fromDate', fromDate);
     if (toDate) q.append('toDate', toDate);
 
-    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
     const tenantId = getActiveTenantId();
     const userId = getActiveUserId();
     if (tenantId) q.append('tenantId', tenantId);
     if (userId) q.append('userId', userId);
-    const url = `${API_BASE_URL}/v1/companies/${companyId}/reports/${reportKey}/export?${q.toString()}`;
+    const url = `/v1/companies/${companyId}/reports/${reportKey}/export?${q.toString()}`;
 
     if (format === 'pdf') {
       // In PDF mode, open popup synchronously to satisfy browser user gesture & Playwright listeners, then stream HTML
       const printWin = typeof window !== 'undefined' ? window.open('about:blank', '_blank') : null;
       try {
-        const res = await fetch(url, {
-          headers: {
-            ...(token ? { authorization: `Bearer ${token}` } : {}),
-            'x-tenant-id': tenantId,
-            'x-user-id': userId,
-          },
-        });
+        const res = await fetchWithAuth(url, { headers: { 'x-user-id': userId } });
 
         if (!res.ok) {
           const err = await res.text();
@@ -2059,13 +2331,7 @@ export const apiClient = {
       return;
     }
 
-    const res = await fetch(url, {
-      headers: {
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        'x-tenant-id': tenantId,
-        'x-user-id': userId,
-      },
-    });
+    const res = await fetchWithAuth(url, { headers: { 'x-user-id': userId } });
 
     if (!res.ok) {
       const err = await res.text();
@@ -2111,6 +2377,148 @@ export const apiClient = {
     return request<any>(`/v1/reports/shared/${token}`);
   },
 
+  // --- Invoice links & WhatsApp ---
+  /** Public: an invoice shared by link. `render` = server-side PDF printing (not counted as a view). */
+  async getPublicInvoice(token: string, render = false) {
+    return request<PublicInvoiceView>(`/v1/public/invoices/${encodeURIComponent(token)}${render ? '?render=1' : ''}`);
+  },
+  async createInvoiceShareLink(companyId: string, invoiceId: string) {
+    return request<{ url: string; expiresAt: string }>(`/v1/companies/${companyId}/invoices/${invoiceId}/share-link`, {
+      method: 'POST',
+    });
+  },
+  async revokeInvoiceShareLinks(companyId: string, invoiceId: string) {
+    return request<{ revoked: number }>(`/v1/companies/${companyId}/invoices/${invoiceId}/share-link/revoke`, {
+      method: 'POST',
+    });
+  },
+  async sendInvoiceOnWhatsApp(companyId: string, invoiceId: string, body: { phone?: string; name?: string }) {
+    return request<WhatsAppMessage>(`/v1/companies/${companyId}/invoices/${invoiceId}/whatsapp`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  async listInvoiceWhatsAppMessages(companyId: string, invoiceId: string) {
+    return request<WhatsAppMessage[]>(`/v1/companies/${companyId}/invoices/${invoiceId}/whatsapp`);
+  },
+  async getWhatsAppStatus() {
+    return request<WhatsAppStatus>(`/v1/whatsapp/status`);
+  },
+
+  // --- Support tickets ---
+  async getCurrentUser() {
+    return request<{ id: string; tenantId: string; role: string; email?: string }>(`/v1/auth/me`);
+  },
+  async listSupportTickets(status: 'open' | 'closed' | 'all' = 'open') {
+    return request<SupportTicketSummary[]>(`/v1/support/tickets?status=${status}`);
+  },
+  async getSupportUnreadCount() {
+    return request<{ unread: number }>(`/v1/support/tickets/unread-count`);
+  },
+  async createSupportTicket(form: FormData) {
+    return request<SupportTicketSummary>(`/v1/support/tickets`, { method: 'POST', body: form });
+  },
+  async getSupportTicket(id: string) {
+    return request<SupportTicketDetail>(`/v1/support/tickets/${id}`);
+  },
+  async replySupportTicket(id: string, form: FormData) {
+    return request<SupportTicketSummary>(`/v1/support/tickets/${id}/messages`, { method: 'POST', body: form });
+  },
+  async closeSupportTicket(id: string) {
+    return request<SupportTicketSummary>(`/v1/support/tickets/${id}/close`, { method: 'POST' });
+  },
+  /** Downloads an attachment with the session cookie and saves it. */
+  async downloadSupportAttachment(path: string, fileName: string) {
+    const res = await apiFetch(path);
+    if (!res.ok) throw new Error(`Download failed (${res.status})`);
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  },
+  async adminListSupportTickets(q: { status?: string; search?: string; page?: number }) {
+    const p = new URLSearchParams();
+    if (q.status) p.set('status', q.status);
+    if (q.search) p.set('search', q.search);
+    if (q.page) p.set('page', String(q.page));
+    return request<SupportQueuePage>(`/v1/admin/support/tickets?${p.toString()}`);
+  },
+  async adminGetSupportTicket(id: string) {
+    return request<SupportTicketAdminDetail>(`/v1/admin/support/tickets/${id}`);
+  },
+  async adminReplySupportTicket(id: string, form: FormData) {
+    return request<SupportTicketSummary>(`/v1/admin/support/tickets/${id}/messages`, { method: 'POST', body: form });
+  },
+  async adminUpdateSupportTicket(id: string, body: { status?: string; priority?: string; assign?: 'me' | 'none' }) {
+    return request<SupportTicketSummary>(`/v1/admin/support/tickets/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
+  },
+
+  // --- Platform Admin Console (SUPER_ADMIN) ---
+  async adminGetOverview() {
+    return request<any>('/v1/admin/overview');
+  },
+  async adminListTenants(params: { search?: string; status?: string; page?: number; pageSize?: number } = {}) {
+    const p = new URLSearchParams();
+    if (params.search) p.set('search', params.search);
+    if (params.status) p.set('status', params.status);
+    if (params.page) p.set('page', String(params.page));
+    if (params.pageSize) p.set('pageSize', String(params.pageSize));
+    const q = p.toString();
+    return request<any>(`/v1/admin/tenants${q ? `?${q}` : ''}`);
+  },
+  async adminUpdateTenantSubscription(
+    tenantId: string,
+    body: {
+      planCode?: string;
+      currentPeriodEnd?: string;
+      status?: 'TRIALING' | 'ACTIVE' | 'CANCELLED';
+      graceDays?: number;
+      notes?: string;
+    },
+  ) {
+    return request<any>(`/v1/admin/billing/tenants/${tenantId}/subscription`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  async adminListUsers(params: { search?: string; role?: string; page?: number; pageSize?: number } = {}) {
+    const p = new URLSearchParams();
+    if (params.search) p.set('search', params.search);
+    if (params.role) p.set('role', params.role);
+    if (params.page) p.set('page', String(params.page));
+    if (params.pageSize) p.set('pageSize', String(params.pageSize));
+    const q = p.toString();
+    return request<any>(`/v1/admin/users${q ? `?${q}` : ''}`);
+  },
+  async adminSetUserStatus(userId: string, isActive: boolean) {
+    return request<any>(`/v1/admin/users/${userId}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ isActive }),
+    });
+  },
+  async adminGetSystemHealth() {
+    return request<any>('/v1/admin/system');
+  },
+  async adminRetryOutbox() {
+    return request<{ retried: number }>('/v1/admin/system/outbox/retry', { method: 'POST' });
+  },
+  async adminSendWhatsAppTest(phone: string) {
+    return request<any>('/v1/admin/whatsapp/test', {
+      method: 'POST',
+      body: JSON.stringify({ phone }),
+    });
+  },
+  async adminListAuditLogs(params: { search?: string; page?: number; pageSize?: number } = {}) {
+    const p = new URLSearchParams();
+    if (params.search) p.set('search', params.search);
+    if (params.page) p.set('page', String(params.page));
+    if (params.pageSize) p.set('pageSize', String(params.pageSize));
+    const q = p.toString();
+    return request<any>(`/v1/admin/audit${q ? `?${q}` : ''}`);
+  },
+
   // --- Notification Architecture & Settings ---
   async getNotificationSettings(companyId: string = getActiveCompanyId()) {
     return request<any>(`/v1/companies/${companyId}/notifications/settings`);
@@ -2151,3 +2559,178 @@ export const apiClient = {
   },
 };
 
+
+// ---- Subscription & billing types ----
+export interface PlanLimits {
+  companies: number;
+  users: number;
+  storageGb: number;
+  whatsappPerMonth: number;
+}
+
+export interface BillingPlan {
+  code: string;
+  name: string;
+  description: string;
+  segment: string;
+  priceMonthlyPaise: number;
+  priceYearlyPaise: number;
+  limits: PlanLimits;
+  features: string[];
+}
+
+export interface BillingCatalog {
+  plans: BillingPlan[];
+  gstRatePercent: number;
+  pricesExcludeGst: boolean;
+  states: Array<{ code: string; name: string; label: string }>;
+  checkoutAvailable: boolean;
+  cashfreeMode: 'sandbox' | 'production';
+}
+
+export interface SubscriptionView {
+  planCode: string;
+  planName: string;
+  status: 'TRIALING' | 'ACTIVE' | 'GRACE' | 'EXPIRED';
+  readOnly: boolean;
+  billingCycle: 'MONTHLY' | 'YEARLY' | null;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  graceEndsAt: string | null;
+  limits: PlanLimits;
+  features: string[];
+  usage: { companies: number; users: number; storageBytes: number; whatsappThisMonth: number };
+}
+
+export interface BillingInvoice {
+  id: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  planCode: string;
+  planName: string;
+  billingCycle: 'MONTHLY' | 'YEARLY';
+  periodStart: string;
+  periodEnd: string;
+  billingName: string;
+  gstin: string | null;
+  placeOfSupply: string;
+  seller: { legalName: string; gstin: string; address: string; stateCode: string; sacCode: string };
+  taxablePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+  totalPaise: number;
+}
+
+export interface RecentlyDeletedFile {
+  id: string;
+  fileGroupId: string;
+  clientId: string;
+  clientName: string | null;
+  folderName: string | null;
+  fileName: string;
+  versions: number;
+  sizeBytes: number;
+  deletedAt: string | null;
+  purgeAfter: string | null;
+}
+
+export interface PublicInvoiceView {
+  invoice: any;
+  company: any;
+  settings: Record<string, any>;
+  expiresAt: string;
+}
+
+export interface WhatsAppMessage {
+  id: string;
+  kind: 'INVOICE' | 'PAYMENT_REMINDER' | 'TEST';
+  invoiceId: string | null;
+  toPhone: string;
+  recipientName: string | null;
+  status: 'QUEUED' | 'SENT' | 'DELIVERED' | 'READ' | 'FAILED' | 'SKIPPED';
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: string | null;
+  sentAt: string | null;
+  deliveredAt: string | null;
+  readAt: string | null;
+  failedAt: string | null;
+}
+
+export interface WhatsAppStatus {
+  provider: 'meta' | 'log';
+  live: boolean;
+  usedThisMonth: number;
+  monthlyLimit: number;
+}
+
+export type SupportStatus = 'OPEN' | 'IN_PROGRESS' | 'WAITING_ON_CUSTOMER' | 'RESOLVED' | 'CLOSED';
+
+export interface SupportTicketSummary {
+  id: string;
+  ref: string;
+  subject: string;
+  category: string;
+  priority: 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
+  status: SupportStatus;
+  createdByName: string;
+  assignedToName: string | null;
+  unread: boolean;
+  lastMessageAt: string | null;
+  createdAt: string | null;
+  resolvedAt: string | null;
+  closedAt: string | null;
+}
+
+export interface SupportMessage {
+  id: string;
+  authorType: 'CUSTOMER' | 'STAFF' | 'SYSTEM';
+  authorName: string;
+  body: string;
+  isInternal: boolean;
+  createdAt: string;
+  attachments: Array<{ id: string; fileName: string; contentType: string; sizeBytes: number }>;
+}
+
+export interface SupportTicketDetail extends SupportTicketSummary {
+  messages: SupportMessage[];
+}
+
+export interface SupportTicketAdminDetail extends SupportTicketDetail {
+  assignedToUserId: string | null;
+  createdByEmail: string | null;
+  context: Record<string, string>;
+  customer: {
+    tenantId: string;
+    tenantName: string | null;
+    companyName: string | null;
+    planName: string;
+    subscriptionStatus: string;
+  };
+}
+
+export interface SupportQueueItem {
+  id: string;
+  ref: string;
+  tenantName: string;
+  planCode: string | null;
+  subject: string;
+  category: string;
+  priority: SupportTicketSummary['priority'];
+  status: SupportStatus;
+  createdByName: string;
+  assignedToName: string | null;
+  unread: boolean;
+  lastMessageAt: string;
+  waitingSince: string | null;
+  createdAt: string;
+}
+
+export interface SupportQueuePage {
+  items: SupportQueueItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  counts: Record<string, number>;
+}

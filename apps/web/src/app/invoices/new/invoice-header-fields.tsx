@@ -22,6 +22,7 @@ interface InvoiceHeaderFieldsProps {
   customInvoiceNumber?: string;
   autoInvoiceNumber?: string;
   fetchingNumber?: boolean;
+  isPurchase?: boolean;
   onOpenSettings?: () => void;
   onPartyChange: (partyId: string) => void;
   onBranchChange: (branchId: string) => void;
@@ -51,6 +52,7 @@ export function InvoiceHeaderFields({
   customInvoiceNumber,
   autoInvoiceNumber,
   fetchingNumber,
+  isPurchase,
   onOpenSettings,
   onPartyChange,
   onBranchChange,
@@ -90,13 +92,18 @@ export function InvoiceHeaderFields({
             <Select
               value={documentType}
               onValueChange={onDocumentTypeChange}
-              options={[
-                { label: 'Tax Invoice', value: 'TAX_INVOICE' },
-                { label: 'Credit Note', value: 'CREDIT_NOTE' },
-                { label: 'Debit Note', value: 'DEBIT_NOTE' },
-                { label: 'Proforma Invoice', value: 'PROFORMA_INVOICE' },
-                { label: 'Delivery Challan', value: 'DELIVERY_CHALLAN' },
-              ]}
+              options={
+                isPurchase
+                  ? [
+                      { label: 'Purchase Bill (Tax Invoice)', value: 'PURCHASE_INVOICE' },
+                      { label: 'Purchase Order (PO)', value: 'PURCHASE_ORDER' },
+                    ]
+                  : [
+                      { label: 'Tax Invoice', value: 'TAX_INVOICE' },
+                      { label: 'Proforma Invoice', value: 'PROFORMA_INVOICE' },
+                      { label: 'Delivery Challan', value: 'DELIVERY_CHALLAN' },
+                    ]
+              }
             />
           </FormField>
 
@@ -215,7 +222,7 @@ export function InvoiceHeaderFields({
         </div>
 
         <div className="space-y-4">
-          <FormField label="Customer (Billed To)" required>
+          <FormField label={isPurchase ? 'Vendor / Supplier' : 'Customer (Billed To)'} required>
             <Select
               value={selectedPartyId}
               onValueChange={onPartyChange}
@@ -223,7 +230,7 @@ export function InvoiceHeaderFields({
                 label: `${p.name} ${p.tradeName ? `(${p.tradeName})` : ''}`,
                 value: p.id,
               }))}
-              placeholder="Select a customer..."
+              placeholder={isPurchase ? 'Select a vendor...' : 'Select a customer...'}
             />
           </FormField>
 

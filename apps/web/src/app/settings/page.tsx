@@ -695,6 +695,12 @@ export default function GlobalSettingsPage() {
                 >
                   View Ledgers Directory <ArrowRight className="h-3 w-3" />
                 </Link>
+                <Link
+                  href="/settings/rules"
+                  className="text-xs font-semibold text-brand-text hover:underline flex items-center gap-1"
+                >
+                  Ledger Rules <ArrowRight className="h-3 w-3" />
+                </Link>
               </div>
             </CardContent>
           </Card>

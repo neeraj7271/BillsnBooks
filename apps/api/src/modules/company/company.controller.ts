@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Param, Body, Request } from '@nestjs/common';
+import { Controller, Get, Post, Put, Param, Body, Query, Request } from '@nestjs/common';
 import { UserRole } from '@platform/shared-types';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { requireContext } from '../../common/http/request-context';
@@ -13,9 +13,20 @@ export class CompanyController {
   }
 
   @Get()
-  async listCompanies(@Request() req: any) {
+  async listCompanies(
+    @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('paginated') paginated?: string,
+    @Request() req?: any,
+  ) {
     const tenantId = this.getTenantId(req);
-    return await this.companyService.listCompanies(tenantId);
+    return await this.companyService.listCompanies(tenantId, {
+      search: search?.trim() || undefined,
+      page: page ? parseInt(page, 10) : undefined,
+      limit: limit ? parseInt(limit, 10) : undefined,
+      paginated: paginated === 'true',
+    });
   }
 
   @Roles(UserRole.SUPER_ADMIN, UserRole.FIRM_PARTNER)

@@ -151,7 +151,12 @@ export interface CollectionReminderDto {
   recipient: string;
   messageBody: string;
   status: ReminderStatus;
-  sentAt: string;
+  /** When a provider accepted the message; null while queued or if not sent. */
+  sentAt: string | null;
+  /** Why the reminder was skipped or failed. */
+  errorMessage?: string | null;
+  /** For WhatsApp reminders: a click-to-send link, until the WhatsApp API is set up. */
+  whatsappUrl?: string;
   createdAt: string;
 }
 

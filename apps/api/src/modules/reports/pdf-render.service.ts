@@ -72,6 +72,26 @@ export class PdfRenderService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Prints a web page to an A4 PDF. Waits until `readySelector` appears (the
+   * page sets it once its data has loaded), so a half-loaded page is never printed.
+   */
+  async renderUrlToPdf(url: string, readySelector: string, timeoutMs = 30_000): Promise<Buffer> {
+    const browser = await this.getBrowser();
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      const res = await page.goto(url, { waitUntil: 'networkidle', timeout: timeoutMs });
+      if (res && !res.ok()) throw new Error(`Page returned HTTP ${res.status()}`);
+      await page.waitForSelector(readySelector, { timeout: timeoutMs });
+      await page.emulateMedia({ media: 'print' });
+      const pdfBytes = await page.pdf({ format: 'A4', printBackground: true, preferCSSPageSize: true });
+      return Buffer.from(pdfBytes);
+    } finally {
+      await context.close();
+    }
+  }
+
   async renderHtmlToPdf(
     html: string,
     opts?: { firmName?: string; reportTitle?: string },

@@ -37,3 +37,16 @@ export interface InvoiceTemplateProps {
   settings?: Record<string, any>;
 }
 
+
+/**
+ * Branding images are stored as API paths ("/v1/companies/.../branding/asset?key=...").
+ * Those must be loaded from the API, not the web app's own address.
+ */
+export function brandingAssetUrl(url: unknown): string | null {
+  const u = typeof url === 'string' ? url.trim() : '';
+  if (!u) return null;
+  if (u.startsWith('/v1/')) {
+    return `${(process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000').replace(/\/$/, '')}${u}`;
+  }
+  return u;
+}

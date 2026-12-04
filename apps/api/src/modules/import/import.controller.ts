@@ -39,6 +39,47 @@ export class ImportController {
     return { tenantId, userId, companyId };
   }
 
+  @Post('parse-masters')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: IMPORT_MAX_FILE_BYTES, files: 1 } }))
+  async parseMasters(
+    @UploadedFile() file: Express.Multer.File,
+    @Body('masterType') masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER' = 'PARTIES_MASTER',
+  ) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('No file uploaded. Please attach an Excel (.xlsx) or CSV file.');
+    }
+    const kind = masterType === 'ITEMS_MASTER' ? 'ITEMS_MASTER' : 'PARTIES_MASTER';
+    return {
+      success: true,
+      data: await this.importService.parseMasterExcel(file.buffer, file.originalname, kind),
+    };
+  }
+
+  @Post('import-masters')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: IMPORT_MAX_FILE_BYTES, files: 1 } }))
+  async importMasters(
+    @Param('companyId') companyId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body('masterType') masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER' = 'PARTIES_MASTER',
+    @Request() req?: any,
+  ) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('No file uploaded. Please attach an Excel (.xlsx) or CSV file.');
+    }
+    const { tenantId } = this.getContext(req, companyId);
+    const kind = masterType === 'ITEMS_MASTER' ? 'ITEMS_MASTER' : 'PARTIES_MASTER';
+    return {
+      success: true,
+      data: await this.importService.importMasterExcel(
+        tenantId,
+        companyId,
+        file.buffer,
+        file.originalname,
+        kind,
+      ),
+    };
+  }
+
   @Post('upload')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: IMPORT_MAX_FILE_BYTES, files: 1 } }))
   async uploadFile(
@@ -303,6 +344,52 @@ export class ImportController {
   async deleteBatch(@Param('companyId') companyId: string, @Param('batchId') batchId: string, @Request() req?: any) {
     const { tenantId } = this.getContext(req, companyId);
     return { success: true, data: await this.importService.deleteBatch(tenantId, companyId, batchId) };
+  }
+
+  @Get(':batchId/missing-ledgers-template')
+  async downloadMissingLedgersTemplate(
+    @Param('companyId') companyId: string,
+    @Param('batchId') batchId: string,
+    @Res() res: Response,
+    @Request() req?: any,
+  ) {
+    const { tenantId } = this.getContext(req, companyId);
+    const { items, ledgerGroupNames, isBankStatement } = await this.importService.getMissingLedgersTemplateData(
+      tenantId,
+      companyId,
+      batchId,
+    );
+    const buffer = await this.templateService.generateMissingLedgersTemplate(
+      items,
+      ledgerGroupNames,
+      isBankStatement,
+    );
+    res.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="missing-parties-ledgers-${batchId.slice(0, 8)}.xlsx"`,
+      'Content-Length': buffer.length,
+    });
+    res.end(buffer);
+  }
+
+  @Post(':batchId/parse-bulk-ledgers')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: IMPORT_MAX_FILE_BYTES, files: 1 } }))
+  async parseBulkLedgersFile(
+    @Param('companyId') companyId: string,
+    @Param('batchId') batchId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Request() req?: any,
+  ) {
+    if (!file) throw new BadRequestException('File is required');
+    const { tenantId } = this.getContext(req, companyId);
+    const data = await this.importService.parseBulkLedgersFile(
+      tenantId,
+      companyId,
+      batchId,
+      file.buffer,
+      file.originalname,
+    );
+    return { success: true, data };
   }
 
   @Post(':batchId/post')

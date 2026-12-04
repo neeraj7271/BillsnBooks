@@ -141,7 +141,7 @@ export default function NotificationSettingsPage() {
     setTesting(true);
     try {
       const res = await apiClient.sendTestNotification(activeCompanyId, testChannel);
-      showToast('success', res?.message || `Test alert sent via ${testChannel}`);
+      showToast(res?.success === false ? 'error' : 'success', res?.message || `Test alert sent via ${testChannel}`);
     } catch (err: unknown) {
       showToast('error', err instanceof Error ? err.message : 'Test alert failed');
     } finally {
@@ -153,9 +153,10 @@ export default function NotificationSettingsPage() {
     setScanning(true);
     try {
       const res = await apiClient.triggerNotificationScan(activeCompanyId);
+      const skippedNote = res?.skippedMessages ? `, ${res.skippedMessages} not sent (see delivery log)` : '';
       showToast(
         'success',
-        `Scheduler scan finished: ${res?.dispatchedAlerts || 0} alerts dispatched (${res?.skippedDuplicates || 0} duplicate alerts skipped).`,
+        `Scan finished: ${res?.dispatchedAlerts || 0} alerts, ${res?.queuedMessages || 0} emails queued${skippedNote}; ${res?.skippedDuplicates || 0} duplicates skipped.`,
       );
     } catch (err: unknown) {
       showToast('error', err instanceof Error ? err.message : 'Scan execution failed');

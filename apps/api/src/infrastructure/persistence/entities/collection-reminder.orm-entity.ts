@@ -62,11 +62,21 @@ export class CollectionReminderOrmEntity {
   @Column({ name: 'message_body', type: 'text' })
   messageBody!: string;
 
-  @Column({ type: 'varchar', length: 32, default: ReminderStatus.SENT })
+  @Column({ type: 'varchar', length: 32, default: ReminderStatus.QUEUED })
   status!: ReminderStatus;
 
-  @Column({ name: 'sent_at', type: 'timestamptz', default: () => 'NOW()' })
-  sentAt!: Date;
+  /** Set only when a provider accepted the message. */
+  @Column({ name: 'sent_at', type: 'timestamptz', nullable: true })
+  sentAt?: Date | null;
+
+  @Column({ type: 'varchar', length: 32, nullable: true })
+  provider?: string | null;
+
+  @Column({ name: 'provider_message_id', type: 'varchar', length: 255, nullable: true })
+  providerMessageId?: string | null;
+
+  @Column({ name: 'error_message', type: 'text', nullable: true })
+  errorMessage?: string | null;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt!: Date;

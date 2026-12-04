@@ -183,8 +183,77 @@ export interface InvoiceDto {
   approvedAt?: string;
   rejectionReason?: string;
   items: InvoiceItemDto[];
+  /** Credit / debit notes only: the document the note adjusts. */
+  originalVoucherId?: string;
+  originalInvoiceId?: string;
+  originalDocumentNumber?: string;
+  originalDocumentDate?: string;
+  noteReason?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** GST CDN reasons (GSTR-1 table 9B). */
+export const NOTE_REASONS = [
+  'Sales Return',
+  'Post Sale Discount',
+  'Deficiency in Services',
+  'Correction in Invoice',
+  'Change in POS',
+  'Finalization of Provisional Assessment',
+  'Others',
+] as const;
+
+export interface CreateNoteDto {
+  noteType: 'CREDIT_NOTE' | 'DEBIT_NOTE';
+  /** The posted SALES (credit note) or PURCHASE (debit note) voucher being adjusted. */
+  originalVoucherId: string;
+  noteDate: string;
+  reason: string;
+  notes?: string;
+  customNoteNumber?: string;
+  items: Array<{
+    description: string;
+    hsnSacCode?: string;
+    quantity: number;
+    uom?: string;
+    unitPrice: number;
+    gstRatePercent: number;
+  }>;
+  idempotencyKey?: string;
+}
+
+/** A posted sales invoice / purchase bill a note can still be raised against. */
+export interface NoteSourceDto {
+  voucherId: string;
+  voucherType: 'SALES' | 'PURCHASE';
+  invoiceId?: string;
+  documentNumber: string;
+  documentDate: string;
+  partyId?: string;
+  partyName: string;
+  partyGstin?: string;
+  supplyType: 'INTRA_STATE' | 'INTER_STATE' | 'NO_TAX';
+  taxableAmount: number;
+  taxAmount: number;
+  totalAmount: number;
+  /** Already reduced by earlier, non-cancelled notes. */
+  remainingTaxable: number;
+  remainingTotal: number;
+  /** Original GST rate where it is a single rate, else undefined. */
+  gstRatePercent?: number;
+  hsnSacCode?: string;
+  source: 'INVOICE' | 'IMPORT' | 'OTHER';
+  /** Original invoice/bill line items for pre-filling credit/debit notes. */
+  items?: Array<{
+    description: string;
+    hsnSacCode?: string;
+    quantity: number;
+    uom: string;
+    unitPrice: number;
+    gstRatePercent: number;
+    taxableAmount: number;
+  }>;
 }
 
 export interface ApprovalRequestDto {

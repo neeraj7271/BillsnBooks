@@ -104,6 +104,7 @@ export default function NumberingSettingsPage() {
     if (!selectedSeries) {
       const codeMap: Record<string, string> = {
         TAX_INVOICE: 'INV',
+        PURCHASE_INVOICE: 'PB',
         CREDIT_NOTE: 'CN',
         DEBIT_NOTE: 'DN',
         PURCHASE_ORDER: 'PO',
@@ -356,6 +357,7 @@ export default function NumberingSettingsPage() {
                   onValueChange={handleDocTypeChange}
                   options={[
                     { label: 'Tax Invoice (Standard GST)', value: 'TAX_INVOICE' },
+                    { label: 'Purchase Bill (Vendor Invoice)', value: 'PURCHASE_INVOICE' },
                     { label: 'Credit Note (Sales Return / Sec 34)', value: 'CREDIT_NOTE' },
                     { label: 'Debit Note (Purchase Return / Sec 34)', value: 'DEBIT_NOTE' },
                     { label: 'Purchase Order (Procurement)', value: 'PURCHASE_ORDER' },

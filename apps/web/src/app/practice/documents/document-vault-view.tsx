@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { Button, Badge, Input, DateText, Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
+import { RecentlyDeletedPanel } from './recently-deleted-panel';
 
 export interface VaultFolder {
   id: string;
@@ -106,6 +107,7 @@ export function DocumentVaultView({ clientId }: DocumentVaultViewProps) {
 
   // Delete confirm modal
   const [deletingFile, setDeletingFile] = useState<VaultFile | null>(null);
+  const [trashVersion, setTrashVersion] = useState(0);
 
   const loadVault = async () => {
     if (!clientId) return;
@@ -279,6 +281,7 @@ export function DocumentVaultView({ clientId }: DocumentVaultViewProps) {
       await apiClient.deleteVaultFile(deletingFile.id);
       setDeletingFile(null);
       if (previewFile?.id === deletingFile.id) setPreviewFile(null);
+      setTrashVersion((v) => v + 1);
       await loadVault();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Delete failed');
@@ -764,6 +767,8 @@ export function DocumentVaultView({ clientId }: DocumentVaultViewProps) {
         </DialogContent>
       </Dialog>
 
+      <RecentlyDeletedPanel clientId={clientId} refreshKey={trashVersion} onRestored={loadVault} />
+
       {/* Delete Confirm Dialog */}
       <Dialog open={Boolean(deletingFile)} onOpenChange={(o) => !o && setDeletingFile(null)}>
         <DialogContent size="xs">
@@ -771,7 +776,7 @@ export function DocumentVaultView({ clientId }: DocumentVaultViewProps) {
             <DialogTitle>Archive / Delete Document?</DialogTitle>
           </DialogHeader>
           <p className="text-xs text-secondary">
-            <strong>{deletingFile?.fileName}</strong> will be removed from the active vault and archived in compliance storage (<code className="font-mono">deleted/</code>). Audit logs remain intact.
+            <strong>{deletingFile?.fileName}</strong> and all its versions move to Recently deleted, where they can be restored for 30 days before being permanently removed. The audit trail is kept.
           </p>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setDeletingFile(null)}>

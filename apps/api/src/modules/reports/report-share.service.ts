@@ -7,15 +7,21 @@ import {
   ReportShareResponseDto,
 } from '@platform/shared-types';
 import * as crypto from 'crypto';
+import { EmailService } from '../email/email.service';
+import { reportShareEmail } from '../email/email-templates';
 
 @Injectable()
 export class ReportShareService {
-  constructor(private readonly uow: UnitOfWorkService) {}
+  constructor(
+    private readonly uow: UnitOfWorkService,
+    private readonly email: EmailService,
+  ) {}
 
   /**
    * Create an expiring share token for a report and the links to send it.
-   * Email delivery is not wired up yet, so emailSent is always false and the
-   * caller must send the link itself (copy / WhatsApp).
+   * When a recipient email is given, the link is emailed after the share is
+   * saved; emailSent is true only if the email provider accepted the message.
+   * The link is always returned so it can be copied or sent on WhatsApp.
    */
   async createReportShare(
     tenantId: string,
@@ -24,7 +30,7 @@ export class ReportShareService {
     dto: ReportShareRequestDto,
     baseUrl: string,
   ): Promise<ReportShareResponseDto & { whatsappUrl: string }> {
-    return this.uow.executeInTransaction(async (qr) => {
+    const created = await this.uow.executeInTransaction(async (qr) => {
       const company = await qr.manager.findOne(CompanyOrmEntity, {
         where: { id: companyId, tenantId },
       });
@@ -73,8 +79,23 @@ export class ReportShareService {
         whatsappShareText,
         expiresAt: share.expiresAt.toISOString(),
         emailSent: false,
+        emailContext: { companyName, title, days },
       };
     });
+
+    const { emailContext, ...response } = created;
+    if (dto.recipientEmail) {
+      const content = reportShareEmail({
+        companyName: emailContext.companyName,
+        reportTitle: emailContext.title,
+        shareUrl: response.shareUrl,
+        days: emailContext.days,
+        personalMessage: dto.personalMessage,
+      });
+      const result = await this.email.send({ to: [dto.recipientEmail.trim()], ...content });
+      response.emailSent = result.status === 'ACCEPTED';
+    }
+    return response;
   }
 
   /**

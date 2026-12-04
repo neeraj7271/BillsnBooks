@@ -74,6 +74,8 @@ import { ReportShareOrmEntity } from './entities/report-share.orm-entity';
 import { PartyRegistrationOrmEntity } from './entities/party-registration.orm-entity';
 import { PartyAddressOrmEntity } from './entities/party-address.orm-entity';
 import { PartyLedgerLinkOrmEntity } from './entities/party-ledger-link.orm-entity';
+import { MappingRuleOrmEntity } from './entities/mapping-rule.orm-entity';
+import { RuleLearningEventOrmEntity } from './entities/rule-learning-event.orm-entity';
 import { InitialSchemaAndInvariants1730300000000 } from './migrations/1730300000000-InitialSchemaAndInvariants';
 import { TallyAndImportStaging1730400000000 } from './migrations/1730400000000-TallyAndImportStaging';
 import { BankReconciliationAndDiscovery1730500000000 } from './migrations/1730500000000-BankReconciliationAndDiscovery';
@@ -94,6 +96,32 @@ import { PracticePlatformV2Core1731900000000 } from './migrations/1731900000000-
 import { PracticePlatformV2Phase21732000000000 } from './migrations/1732000000000-PracticePlatformV2Phase2';
 import { TeamAndReviewEngine1732100000000 } from './migrations/1732100000000-TeamAndReviewEngine';
 import { VoucherAmendmentLink1732300000000 } from './migrations/1732300000000-VoucherAmendmentLink';
+import { CreditDebitNotes1732400000000 } from './migrations/1732400000000-CreditDebitNotes';
+import { MappingRulesAndLearning1732500000000 } from './migrations/1732500000000-MappingRulesAndLearning';
+import { BackgroundJobsAndMessageDelivery1732600000000 } from './migrations/1732600000000-BackgroundJobsAndMessageDelivery';
+import { SubscriptionsAndBilling1732700000000 } from './migrations/1732700000000-SubscriptionsAndBilling';
+import { StorageQuotaAndVaultTrash1732800000000 } from './migrations/1732800000000-StorageQuotaAndVaultTrash';
+import { WhatsAppMessaging1732900000000 } from './migrations/1732900000000-WhatsAppMessaging';
+import { SupportTickets1733000000000 } from './migrations/1733000000000-SupportTickets';
+import { PlatformAdminViews1733100000000 } from './migrations/1733100000000-PlatformAdminViews';
+import { SuperAdminPortal1733200000000 } from './migrations/1733200000000-SuperAdminPortal';
+import {
+  SupportTicketOrmEntity,
+  SupportTicketMessageOrmEntity,
+  SupportTicketAttachmentOrmEntity,
+} from './entities/support.orm-entity';
+import {
+  WhatsAppMessageOrmEntity,
+  WhatsAppOptOutOrmEntity,
+  InvoiceShareOrmEntity,
+} from './entities/whatsapp.orm-entity';
+import {
+  BillingPlanOrmEntity,
+  SubscriptionOrmEntity,
+  BillingOrderOrmEntity,
+  BillingInvoiceOrmEntity,
+  BillingWebhookEventOrmEntity,
+} from './entities/billing.orm-entity';
 
 export const AppDataSource = new DataSource({
   type: 'postgres',
@@ -181,6 +209,19 @@ export const AppDataSource = new DataSource({
     PartyRegistrationOrmEntity,
     PartyAddressOrmEntity,
     PartyLedgerLinkOrmEntity,
+    MappingRuleOrmEntity,
+    RuleLearningEventOrmEntity,
+    BillingPlanOrmEntity,
+    SubscriptionOrmEntity,
+    BillingOrderOrmEntity,
+    BillingInvoiceOrmEntity,
+    BillingWebhookEventOrmEntity,
+    WhatsAppMessageOrmEntity,
+    WhatsAppOptOutOrmEntity,
+    InvoiceShareOrmEntity,
+    SupportTicketOrmEntity,
+    SupportTicketMessageOrmEntity,
+    SupportTicketAttachmentOrmEntity,
   ],
   migrations: [
     InitialSchemaAndInvariants1730300000000,
@@ -203,6 +244,15 @@ export const AppDataSource = new DataSource({
     PracticePlatformV2Phase21732000000000,
     TeamAndReviewEngine1732100000000,
     VoucherAmendmentLink1732300000000,
+    CreditDebitNotes1732400000000,
+    MappingRulesAndLearning1732500000000,
+    BackgroundJobsAndMessageDelivery1732600000000,
+    SubscriptionsAndBilling1732700000000,
+    StorageQuotaAndVaultTrash1732800000000,
+    WhatsAppMessaging1732900000000,
+    SupportTickets1733000000000,
+    PlatformAdminViews1733100000000,
+    SuperAdminPortal1733200000000,
   ],
   migrationsRun: false,
 });

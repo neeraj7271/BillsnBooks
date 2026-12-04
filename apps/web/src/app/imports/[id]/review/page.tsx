@@ -28,13 +28,25 @@ import {
   ExternalLink,
   Eye,
   Trash2,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  Calculator,
+  Ban,
+  ChevronDown,
 } from 'lucide-react';
 import { BackButton } from '@/components/back-button';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { MissingMastersModal } from '@/app/imports/new/missing-masters-modal';
-import { confirmDialog } from '@platform/ui';
-import { GstFixPreviewDialog, InvoicePreviewDialog, RowEditorDialog } from './import-dialogs';
+import { confirmDialog, toast } from '@platform/ui';
+import { BankBookingPreset, GstFixPreviewDialog, InvoicePreviewDialog, MathFixPreviewDialog, RowEditorDialog } from './import-dialogs';
+import {
+  CreateMissingLedgerDialog,
+  BulkCreateLedgersDialog,
+  CreateRuleDialog,
+  BulkCreateRulesDialog,
+} from './bank-rule-ledger-dialogs';
 
 export default function BatchReviewCockpitPage() {
   const params = useParams();
@@ -54,10 +66,24 @@ export default function BatchReviewCockpitPage() {
 
   const [previewRow, setPreviewRow] = useState<any | null>(null);
   const [editRow, setEditRow] = useState<any | null>(null);
+  const [editPreset, setEditPreset] = useState<BankBookingPreset | null>(null);
+  const [openBookRowId, setOpenBookRowId] = useState<string | null>(null);
   const [gstFixOpen, setGstFixOpen] = useState(false);
+  const [gstFixRowIds, setGstFixRowIds] = useState<string[] | null>(null);
+  const [mathFixRow, setMathFixRow] = useState<any | null>(null);
   const [ledgers, setLedgers] = useState<any[]>([]);
   const [quickMapLedgerId, setQuickMapLedgerId] = useState('');
   const [postFailures, setPostFailures] = useState<{ rowIndex: number; error: string }[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [issueFilter, setIssueFilter] = useState<'ALL' | 'MASTER' | 'GST' | 'MATH' | 'DUPLICATE' | 'DATE'>('ALL');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectedBulkLedgerId, setSelectedBulkLedgerId] = useState('');
+  const [createLedgerRow, setCreateLedgerRow] = useState<any | null>(null);
+  const [bulkLedgersOpen, setBulkLedgersOpen] = useState(false);
+  const [createRuleRow, setCreateRuleRow] = useState<any | null>(null);
+  const [bulkRulesOpen, setBulkRulesOpen] = useState(false);
 
   useEffect(() => {
     if (!activeCompanyId) return;
@@ -153,7 +179,7 @@ export default function BatchReviewCockpitPage() {
     try {
       await apiClient.excludeImportRows(activeCompanyId, batchId, unresolvedIds);
       await loadBatchDetails();
-      setMessage({ type: 'success', text: `Excluded ${unresolvedIds.length} row(s). The remaining rows can be approved and posted.` });
+      toast.success(`Excluded ${unresolvedIds.length} row(s). The remaining rows can be approved and posted.`);
     } catch (err: unknown) {
       setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not exclude rows' });
     } finally {
@@ -168,7 +194,7 @@ export default function BatchReviewCockpitPage() {
     try {
       await apiClient.applyMapping(activeCompanyId, batchId, { ...(batch?.columnMapping || {}), bankLedgerId });
       await loadBatchDetails();
-      setMessage({ type: 'success', text: 'Bank account set and rows re-validated.' });
+      toast.success('Bank account set and rows re-validated.');
     } catch (err: unknown) {
       setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not set the bank account' });
     } finally {
@@ -176,11 +202,14 @@ export default function BatchReviewCockpitPage() {
     }
   };
 
-  const handleAutoFixGst = () => setGstFixOpen(true);
+  const handleAutoFixGst = () => {
+    setGstFixRowIds(null);
+    setGstFixOpen(true);
+  };
 
   const handleGstFixApplied = async (fixedCount: number) => {
     await loadBatchDetails();
-    setMessage({ type: 'success', text: `Changed the type of GST on ${fixedCount} row(s). Amounts and totals are unchanged.` });
+    toast.success(`Changed the type of GST on ${fixedCount} row(s). Amounts and totals are unchanged.`);
   };
 
   /** Re-scan before opening, so the resolver always reflects the current rows. */
@@ -238,14 +267,145 @@ export default function BatchReviewCockpitPage() {
       });
       await loadBatchDetails();
       setQuickMapLedgerId('');
-      setMessage({ type: 'success', text: `Mapped ${yellowIds.length} unmatched row(s) to the selected ledger.` });
+      toast.success(`Mapped ${yellowIds.length} unmatched row(s) to the selected ledger.`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Bulk fix failed';
-      setMessage({ type: 'error', text: `Bulk fix failed: ${msg}` });
+      setMessage({
+        type: 'error',
+        text: `Bulk fix failed: ${msg}`,
+      });
     } finally {
       setProcessing(false);
     }
   };
+
+  const handleSingleGstFix = (row: any) => {
+    setGstFixRowIds([row.id]);
+    setGstFixOpen(true);
+  };
+
+  const handleSingleMathFix = (row: any) => {
+    setMathFixRow(row);
+  };
+
+  const handleSingleMapLedger = async (row: any, ledgerId: string) => {
+    if (!ledgerId) return;
+    setProcessing(true);
+    setMessage(null);
+    try {
+      await apiClient.bulkFixRows(activeCompanyId, batchId, {
+        rowIds: [row.id],
+        targetField: 'matchedLedgerId',
+        fixValue: ledgerId,
+      });
+      await loadBatchDetails();
+      toast.success(`Mapped row ${row.rowIndex} to the selected account.`);
+    } catch (err: unknown) {
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not map ledger' });
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleExcludeIds = async (rowIds: string[], label: string) => {
+    if (rowIds.length === 0) return;
+    if (!window.confirm(`Exclude ${label} from this import? Excluded rows will not be posted.`)) return;
+    setProcessing(true);
+    setMessage(null);
+    try {
+      await apiClient.excludeImportRows(activeCompanyId, batchId, rowIds);
+      setSelectedIds(new Set());
+      await loadBatchDetails();
+      toast.success(`Excluded ${label}.`);
+    } catch (err: unknown) {
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Could not exclude rows' });
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleBulkMapSelected = async (ledgerId: string) => {
+    const ids = Array.from(selectedIds);
+    if (!ledgerId || ids.length === 0) return;
+    setProcessing(true);
+    setMessage(null);
+    try {
+      await apiClient.bulkFixRows(activeCompanyId, batchId, {
+        rowIds: ids,
+        targetField: 'matchedLedgerId',
+        fixValue: ledgerId,
+      });
+      setSelectedIds(new Set());
+      setSelectedBulkLedgerId('');
+      await loadBatchDetails();
+      toast.success(`Mapped ${ids.length} selected row(s) to the chosen ledger.`);
+    } catch (err: unknown) {
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Bulk map failed' });
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleBulkGstSelected = () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setGstFixRowIds(ids);
+    setGstFixOpen(true);
+  };
+
+  const isGstTypeError = (reasons: string[]) =>
+    /\b(cgst|sgst|igst|inter-state|intra-state)\b/i.test(reasons.join(' '));
+  const isMathError = (reasons: string[]) =>
+    /\b(total|math|unbalanced|arithmetic)\b|taxable\s*\+/i.test(reasons.join(' '));
+  const hasGstTypeErrors = useMemo(
+    () => rows.some((r) => !r.generatedVoucherId && r.validationState === 'RED' && isGstTypeError(Array.isArray(r.errorReasons) ? r.errorReasons : [])),
+    [rows],
+  );
+
+  const matchesIssueFilter = (row: any) => {
+    if (issueFilter === 'ALL') return true;
+    const text = (Array.isArray(row.errorReasons) ? row.errorReasons : []).join(' ').toLowerCase();
+    if (issueFilter === 'MASTER') return row.validationState === 'YELLOW' || /\b(ledger|party|master|unmatched)\b/.test(text);
+    if (issueFilter === 'GST') return /\b(gst|cgst|sgst|igst|pos|state|gstin)\b/.test(text);
+    if (issueFilter === 'MATH') return isMathError(Array.isArray(row.errorReasons) ? row.errorReasons : []);
+    if (issueFilter === 'DUPLICATE') return /\bduplicate\b/.test(text);
+    if (issueFilter === 'DATE') return /\b(date|period|financial year|locked)\b/.test(text);
+    return true;
+  };
+
+  const filteredRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (activeTab !== 'ALL' && r.validationState !== activeTab) return false;
+      if (!matchesIssueFilter(r)) return false;
+      if (!q) return true;
+      const d = r.parsedData || {};
+      const hay = [
+        r.rowIndex,
+        d.voucherNumber,
+        d.partyName,
+        d.partyGstin,
+        d.hsnCode,
+        r.matchedLedger?.name || r.matchedLedgerName,
+        ...(Array.isArray(r.errorReasons) ? r.errorReasons : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [rows, activeTab, issueFilter, searchQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedRows = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredRows.slice(start, start + pageSize);
+  }, [filteredRows, safePage, pageSize]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [activeTab, issueFilter, searchQuery, pageSize]);
 
   const handleApproveAndPost = async () => {
     setProcessing(true);
@@ -350,7 +510,7 @@ export default function BatchReviewCockpitPage() {
             </Button>
           )}
 
-          {counts.red > 0 && !isPosted && !isBank && (
+          {hasGstTypeErrors && !isPosted && !isBank && (
             <Button
               variant="outline"
               size="sm"
@@ -460,53 +620,87 @@ export default function BatchReviewCockpitPage() {
         </div>
       )}
 
-      {/* Guided Resolution Banners */}
-      {!isPosted && counts.red > 0 && (
-        <div className="rounded-xl border border-subtle bg-status-danger-subtle/40 p-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-xs">
-            <AlertTriangle className="h-4 w-4 text-status-danger-text shrink-0 mt-0.5" />
-            <div>
-              <span className="font-bold text-primary">
-                {counts.red} row(s) are blocked by statutory or math errors.
-              </span>{' '}
-              <span className="text-secondary">
-                Click <strong>Fix GST type</strong> to see and apply the CGST+SGST ↔ IGST corrections, or click <strong>Edit</strong> on any row below to fix fields inline.
-              </span>
-            </div>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleAutoFixGst}
-            loading={processing}
-            leftIcon={<Sparkles className="h-3.5 w-3.5 text-status-info-text" />}
+      {/* 3-Step Guided Resolution Stepper */}
+      {!isPosted && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div
+            className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+              counts.yellow === 0
+                ? 'border-status-success/40 bg-status-success-subtle/20'
+                : 'border-status-warning bg-status-warning-subtle/40'
+            }`}
           >
-            Fix GST type
-          </Button>
-        </div>
-      )}
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-muted">Step 1 · Masters</div>
+              <div className="text-xs font-bold text-primary mt-0.5">
+                {counts.yellow === 0
+                  ? 'All parties & ledgers matched'
+                  : `${counts.yellow} row(s) need party/ledger mapping`}
+              </div>
+            </div>
+            {counts.yellow > 0 ? (
+              <Button variant="outline" size="xs" onClick={missingMastersCount > 0 ? openMasterResolver : () => setActiveTab('YELLOW')}>
+                {missingMastersCount > 0 ? `Resolve (${missingMastersCount})` : 'View YELLOW'}
+              </Button>
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-status-success shrink-0" />
+            )}
+          </div>
 
-      {!isPosted && missingMastersCount > 0 && (
-        <div className="rounded-xl border border-subtle bg-status-warning-subtle/40 p-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-xs">
-            <Users className="h-4 w-4 text-status-warning-text shrink-0 mt-0.5" />
-            <div>
-              <span className="font-bold text-primary">
-                {missingMastersCount} party/item master(s) aren&apos;t in your ledger yet.
-              </span>{' '}
-              <span className="text-secondary">
-                Map or auto-create them in one click to turn YELLOW rows GREEN.
-              </span>
-            </div>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={openMasterResolver}
-            leftIcon={<Users className="h-3.5 w-3.5 text-brand-text" />}
+          <div
+            className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+              counts.red === 0
+                ? 'border-status-success/40 bg-status-success-subtle/20'
+                : 'border-status-danger bg-status-danger-subtle/40'
+            }`}
           >
-            Resolve Missing Masters ({missingMastersCount})
-          </Button>
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-muted">Step 2 · Errors</div>
+              <div className="text-xs font-bold text-primary mt-0.5">
+                {counts.red === 0
+                  ? 'Zero statutory or math errors'
+                  : `${counts.red} row(s) blocked by errors`}
+              </div>
+            </div>
+            {counts.red > 0 ? (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {hasGstTypeErrors && !isBank && (
+                  <Button variant="outline" size="xs" onClick={handleAutoFixGst} loading={processing}>
+                    Fix GST
+                  </Button>
+                )}
+                <Button variant="outline" size="xs" onClick={() => setActiveTab('RED')}>
+                  View RED
+                </Button>
+              </div>
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-status-success shrink-0" />
+            )}
+          </div>
+
+          <div
+            className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+              counts.red === 0 && counts.yellow === 0 && postable > 0
+                ? 'border-brand/40 bg-brand-subtle/30'
+                : 'border-subtle bg-surface'
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-muted">Step 3 · Post</div>
+              <div className="text-xs font-bold text-primary mt-0.5">
+                {postable} ready ({counts.green} clean{counts.blue > 0 ? `, ${counts.blue} high-value` : ''})
+              </div>
+            </div>
+            <Button
+              variant="primary"
+              size="xs"
+              onClick={handleApproveAndPost}
+              loading={processing}
+              disabled={postable === 0 || counts.red > 0 || counts.yellow > 0}
+            >
+              Post ({postable})
+            </Button>
+          </div>
         </div>
       )}
 
@@ -522,12 +716,15 @@ export default function BatchReviewCockpitPage() {
           <CardContent className="p-4">
             <span className="text-[11px] font-semibold text-status-success-text">Clean / Ready (GREEN)</span>
             <div className="text-xl font-black text-status-success-text mt-1">{counts.green}</div>
+            {counts.blue > 0 && (
+              <div className="text-[11px] text-status-info-text mt-0.5">+{counts.blue} high-value (BLUE)</div>
+            )}
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4">
             <span className="text-[11px] font-semibold text-status-warning-text">Needs Mapping (YELLOW)</span>
-            <div className="text-xl font-black text-status-warning-text mt-1">{counts.yellow + counts.blue}</div>
+            <div className="text-xl font-black text-status-warning-text mt-1">{counts.yellow}</div>
           </CardContent>
         </Card>
         <Card>
@@ -577,36 +774,175 @@ export default function BatchReviewCockpitPage() {
 
       {/* Main Ledger Staging Table */}
       <Card>
-        <CardHeader className="py-3 px-4 flex flex-row items-center justify-between border-b border-subtle">
-          <CardTitle className="text-sm">Line Exception Resolver</CardTitle>
-          <div className="flex items-center gap-1 bg-surface-sunken p-1 rounded-xl text-xs">
-            {visibleTabs.map((tab) => {
-              const count =
-                tab === 'ALL'
-                  ? counts.total
-                  : tab === 'GREEN'
-                  ? counts.green
-                  : tab === 'YELLOW'
-                  ? counts.yellow
-                  : tab === 'RED'
-                  ? counts.red
-                  : counts.blue;
-              return (
-                <button
-                  key={tab}
-                  onClick={() => setActiveTab(tab)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
-                    activeTab === tab
-                      ? 'bg-surface text-primary shadow-xs'
-                      : 'text-muted hover:text-primary'
-                  }`}
+        <CardHeader className="py-3 px-4 flex flex-col gap-3 border-b border-subtle">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle className="text-sm">Line Exception Resolver</CardTitle>
+            <div className="flex items-center gap-1 bg-surface-sunken p-1 rounded-xl text-xs flex-wrap">
+              {visibleTabs.map((tab) => {
+                const count =
+                  tab === 'ALL'
+                    ? counts.total
+                    : tab === 'GREEN'
+                    ? counts.green
+                    : tab === 'YELLOW'
+                    ? counts.yellow
+                    : tab === 'RED'
+                    ? counts.red
+                    : counts.blue;
+                return (
+                  <button
+                    key={tab}
+                    onClick={() => setActiveTab(tab)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                      activeTab === tab
+                        ? 'bg-surface text-primary shadow-xs'
+                        : 'text-muted hover:text-primary'
+                    }`}
+                  >
+                    {tab} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Search & Issue Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative flex-1 min-w-[220px] max-w-sm">
+              <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Input
+                size="sm"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search invoice #, party, GSTIN, or error..."
+                className="pl-8"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Filter by issue type"
+                value={issueFilter}
+                onChange={(e) => setIssueFilter(e.target.value as any)}
+                className="h-8 rounded-md border border-default bg-surface px-2.5 text-xs text-primary"
+              >
+                <option value="ALL">All Issue Types</option>
+                <option value="MASTER">Missing Master / Ledger</option>
+                <option value="GST">GST Type / GSTIN / POS</option>
+                <option value="MATH">Total / Tax Math Mismatch</option>
+                <option value="DUPLICATE">Duplicate Invoice / Ref</option>
+                <option value="DATE">Date / Financial Year / Lock</option>
+              </select>
+              {!isPosted && (
+                <>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={processing}
+                    onClick={() => setBulkRulesOpen(true)}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 mr-1" />
+                    Bulk Create Rules
+                  </Button>
+                  {rows.some(
+                    (r) =>
+                      !r.generatedVoucherId &&
+                      (!r.matchedLedgerId || r.parsedData?.ruleMatch?.source === 'fuzzy_master'),
+                  ) && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={processing}
+                      onClick={() => setBulkLedgersOpen(true)}
+                    >
+                      Bulk Create Ledgers
+                    </Button>
+                  )}
+                </>
+              )}
+              {(searchQuery || issueFilter !== 'ALL') && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setIssueFilter('ALL');
+                  }}
                 >
-                  {tab} ({count})
-                </button>
-              );
-            })}
+                  Clear filters
+                </Button>
+              )}
+            </div>
           </div>
         </CardHeader>
+
+        {/* Contextual Selected Rows Bulk Action Bar */}
+        {selectedIds.size > 0 && !isPosted && (
+          <div className="border-b border-subtle bg-brand-subtle/30 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-primary">{selectedIds.size} row(s) selected</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Assign ledger to selected rows"
+                value={selectedBulkLedgerId}
+                onChange={(e) => setSelectedBulkLedgerId(e.target.value)}
+                className="h-7 rounded-md border border-default bg-surface px-2 text-xs text-primary max-w-[220px]"
+              >
+                <option value="">Assign ledger…</option>
+                {mappableLedgers.map((l: any) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={!selectedBulkLedgerId || processing}
+                onClick={() => handleBulkMapSelected(selectedBulkLedgerId)}
+              >
+                Map Selected
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={processing}
+                onClick={() => setBulkRulesOpen(true)}
+              >
+                Bulk Create Rules
+              </Button>
+              {rows.some(
+                (r) =>
+                  selectedIds.has(r.id) &&
+                  !r.generatedVoucherId &&
+                  (!r.matchedLedgerId || r.parsedData?.ruleMatch?.source === 'fuzzy_master'),
+              ) && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={processing}
+                  onClick={() => setBulkLedgersOpen(true)}
+                >
+                  Bulk Create Ledgers
+                </Button>
+              )}
+              {!isBank && (
+                <Button variant="outline" size="xs" disabled={processing} onClick={handleBulkGstSelected}>
+                  Fix GST on Selected
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={processing}
+                onClick={() => handleExcludeIds(Array.from(selectedIds), `${selectedIds.size} selected row(s)`)}
+              >
+                Exclude Selected
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => setSelectedIds(new Set())}>
+                Clear
+              </Button>
+            </div>
+          </div>
+        )}
 
         {counts.yellow > 0 && !isPosted && (
           <div className="border-b border-subtle bg-surface-sunken px-4 py-2.5 flex items-center justify-between text-xs">
@@ -639,114 +975,468 @@ export default function BatchReviewCockpitPage() {
               <Button
                 variant="outline"
                 size="xs"
-                onClick={openMasterResolver}
+                disabled={processing}
+                onClick={() => setBulkLedgersOpen(true)}
               >
-                Open Master Resolver
+                Bulk Create Ledgers
               </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={processing}
+                onClick={() => setBulkRulesOpen(true)}
+              >
+                Bulk Create Rules
+              </Button>
+              {!isBank && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={openMasterResolver}
+                >
+                  Open Master Resolver
+                </Button>
+              )}
             </div>
           </div>
         )}
 
         <CardContent className="p-0">
-          <div className="overflow-x-auto max-h-[560px]">
+          <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="bg-surface-sunken border-b border-default font-semibold text-muted sticky top-0 z-10">
+              <thead className="bg-surface-sunken border-b border-default font-semibold text-muted">
                 <tr>
+                  {!isPosted && (
+                    <th className="py-2.5 px-3 w-8">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all rows on page"
+                        checked={
+                          paginatedRows.filter((r) => !r.generatedVoucherId).length > 0 &&
+                          paginatedRows.filter((r) => !r.generatedVoucherId).every((r) => selectedIds.has(r.id))
+                        }
+                        onChange={(e) => {
+                          const next = new Set(selectedIds);
+                          paginatedRows
+                            .filter((r) => !r.generatedVoucherId)
+                            .forEach((r) => (e.target.checked ? next.add(r.id) : next.delete(r.id)));
+                          setSelectedIds(next);
+                        }}
+                      />
+                    </th>
+                  )}
                   <th className="py-2.5 px-3">#</th>
                   <th className="py-2.5 px-3">Invoice &amp; Date</th>
-                  <th className="py-2.5 px-3">Party &amp; GSTIN</th>
-                  <th className="py-2.5 px-3 text-right">Taxable</th>
-                  <th className="py-2.5 px-3 text-right">Total Amount</th>
+                  <th className="py-2.5 px-3">Party &amp; Narration</th>
+                  <th className="py-2.5 px-3">Expected Ledger</th>
+                  <th className="py-2.5 px-3 text-right">Taxable &amp; GST</th>
+                  <th className="py-2.5 px-3 text-right">Total</th>
                   <th className="py-2.5 px-3">Audit / Error Reasons</th>
                   <th className="py-2.5 px-3 text-center">State</th>
                   <th className="py-2.5 px-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-subtle">
-                {rows
-                  .filter((r) => activeTab === 'ALL' || r.validationState === activeTab)
-                  .map((row) => {
+                {paginatedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={isPosted ? 9 : 10} className="py-8 text-center text-xs text-muted">
+                      No rows match the current tab or filter.
+                    </td>
+                  </tr>
+                ) : (
+                  paginatedRows.map((row) => {
                     const reasons: string[] = Array.isArray(row.errorReasons) ? row.errorReasons : [];
+                    const d = row.parsedData || {};
+                    const reasonText = reasons.join(' ').toLowerCase();
+                    const canQuickGst =
+                      !isPosted &&
+                      !row.generatedVoucherId &&
+                      !isBank &&
+                      row.validationState === 'RED' &&
+                      isGstTypeError(reasons);
+                    const canQuickMath =
+                      !isPosted &&
+                      !row.generatedVoucherId &&
+                      !isBank &&
+                      row.validationState === 'RED' &&
+                      isMathError(reasons);
+                    const canQuickMap = !isPosted && !row.generatedVoucherId && row.validationState === 'YELLOW';
+                    const cgst = Number(d.cgstAmount || 0);
+                    const sgst = Number(d.sgstAmount || 0);
+                    const igst = Number(d.igstAmount || 0);
+
                     return (
-                      <React.Fragment key={row.id}>
-                        <tr className="hover:bg-row-hover">
-                          <td className="py-2.5 px-3 font-mono text-muted">{row.rowIndex}</td>
+                      <tr key={row.id} className="hover:bg-row-hover">
+                        {!isPosted && (
                           <td className="py-2.5 px-3">
-                            <span className="font-bold text-primary">
-                              {row.parsedData?.voucherNumber || 'Missing Inv No'}
-                            </span>
-                            <span className="block text-[11px] text-muted">{row.parsedData?.date || 'N/A'}</span>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <span className="font-semibold text-primary">
-                              {row.parsedData?.partyName || 'Unknown Party'}
-                            </span>
-                            <span className="block font-mono text-[10px] text-muted">
-                              {row.parsedData?.partyGstin || 'No GSTIN'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-right">
-                            <MoneyText amount={row.parsedData?.taxableAmount || 0} />
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-bold">
-                            <MoneyText amount={row.parsedData?.totalAmount || 0} />
-                          </td>
-                          <td className="py-2.5 px-3 max-w-xs">
-                            {reasons.length > 0 ? (
-                              <div className="space-y-0.5 text-[11px]">
-                                {reasons.map((err, i) => (
-                                  <span
-                                    key={i}
-                                    className={`block font-medium ${
-                                      row.validationState === 'RED'
-                                        ? 'text-status-danger-text'
-                                        : 'text-status-warning-text'
-                                    }`}
-                                  >
-                                    • {err}
-                                  </span>
-                                ))}
-                              </div>
-                            ) : (
-                              <span className="text-[11px] text-status-success-text">Passed audit</span>
+                            {!row.generatedVoucherId && (
+                              <input
+                                type="checkbox"
+                                aria-label={`Select row ${row.rowIndex}`}
+                                checked={selectedIds.has(row.id)}
+                                onChange={(e) => {
+                                  const next = new Set(selectedIds);
+                                  if (e.target.checked) next.add(row.id);
+                                  else next.delete(row.id);
+                                  setSelectedIds(next);
+                                }}
+                              />
                             )}
                           </td>
-                          <td className="py-2.5 px-3 text-center">
-                            <Badge
-                              variant={
-                                row.validationState === 'GREEN'
-                                  ? 'success'
-                                  : row.validationState === 'YELLOW'
-                                  ? 'warning'
-                                  : row.validationState === 'BLUE'
-                                  ? 'info'
-                                  : 'danger'
-                              }
-                              size="xs"
-                              dot
-                            >
-                              {row.validationState}
-                            </Badge>
-                          </td>
-                          <td className="py-2.5 px-3 text-right">
-                            <div className="flex justify-end gap-1">
-                              <Button variant="ghost" size="xs" onClick={() => setPreviewRow(row)} leftIcon={<Eye className="h-3 w-3" />}>
-                                View
-                              </Button>
-                              {!isPosted && !row.generatedVoucherId && batch?.status !== 'UPLOADED' && (
-                                <Button variant="ghost" size="xs" onClick={() => setEditRow(row)} leftIcon={<Edit3 className="h-3 w-3" />}>
-                                  Edit
-                                </Button>
-                              )}
+                        )}
+                        <td className="py-2.5 px-3 font-mono text-muted">{row.rowIndex}</td>
+                        <td className="py-2.5 px-3">
+                          <span className="font-bold text-primary">{d.voucherNumber || 'Missing Inv No'}</span>
+                          <span className="block text-[11px] text-muted">{d.date || 'N/A'}</span>
+                          {(d.hsnCode || d.placeOfSupply) && (
+                            <span className="block text-[10px] font-mono text-muted">
+                              {d.hsnCode ? `HSN ${d.hsnCode}` : ''}
+                              {d.hsnCode && d.placeOfSupply ? ' · ' : ''}
+                              {d.placeOfSupply ? `POS ${d.placeOfSupply}` : ''}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className="font-semibold text-primary">{d.partyName || (isBank ? d.narration || 'Bank entry' : 'Unknown Party')}</span>
+                          {!isBank && <span className="block font-mono text-[10px] text-muted">{d.partyGstin || 'No GSTIN'}</span>}
+                          {isBank && (
+                            <span className="block text-[10px] font-mono text-brand-text">
+                              {d.bankBookingMode || (d.bankDirection === 'CREDIT' ? 'RECEIPT' : 'PAYMENT')}
+                              {Array.isArray(d.bankSplits) && d.bankSplits.length > 0 ? ` · Split (${d.bankSplits.length} accounts)` : ''}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[230px]">
+                          {(() => {
+                            const matchedName =
+                              row.matchedLedger?.name ||
+                              row.matchedLedgerName ||
+                              ledgers.find((l) => l.id === row.matchedLedgerId)?.name;
+                            const isUnmatched = !row.matchedLedgerId && !matchedName;
+                            const extractedName =
+                              d.ruleMatch?.extractedKey || d.extractedKey || d.partyName || '';
+                            const badgeLabel =
+                              d.ruleMatch?.source === 'system_rule'
+                                ? 'Bank Rule'
+                                : d.ruleMatch?.source === 'fuzzy_master'
+                                ? 'Fuzzy'
+                                : d.ruleMatch?.source === 'exact_master'
+                                ? 'Exact'
+                                : d.ruleMatch?.source
+                                ? 'Rule'
+                                : null;
+                            return (
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-1.5">
+                                  {!isPosted && !row.generatedVoucherId ? (
+                                    <select
+                                      aria-label={`Expected ledger for row ${row.rowIndex}`}
+                                      value={row.matchedLedgerId || ''}
+                                      disabled={processing}
+                                      onChange={(e) => handleSingleMapLedger(row, e.target.value)}
+                                      className={`h-7 w-full max-w-[240px] rounded border px-2 text-[11px] font-medium bg-surface ${
+                                        isUnmatched
+                                          ? 'border-status-warning/60 text-status-warning-text'
+                                          : 'border-default text-primary'
+                                      }`}
+                                    >
+                                      <option value="">
+                                        {isUnmatched ? 'Select expected ledger…' : matchedName || 'Select ledger…'}
+                                      </option>
+                                      {mappableLedgers.map((l: any) => (
+                                        <option key={l.id} value={l.id}>
+                                          {l.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <span
+                                      className={`text-xs font-medium ${
+                                        isUnmatched ? 'text-status-warning-text' : 'text-status-success-text'
+                                      }`}
+                                    >
+                                      {matchedName || 'Unmatched ledger'}
+                                    </span>
+                                  )}
+                                  {badgeLabel && (
+                                    <span
+                                      title={`Auto-matched via ${d.ruleMatch.source}${
+                                        d.ruleMatch.extractedKey ? ` (${d.ruleMatch.extractedKey})` : ''
+                                      }`}
+                                      className="shrink-0 rounded bg-brand/10 px-1.5 py-0.5 text-[9px] font-medium text-brand-text border border-brand/20"
+                                    >
+                                      {badgeLabel}
+                                    </span>
+                                  )}
+                                </div>
+                                {!isPosted && !row.generatedVoucherId && (
+                                  <div className="space-y-1">
+                                    {(isUnmatched || d.ruleMatch?.source === 'fuzzy_master') &&
+                                      extractedName && (
+                                        <div className="text-[10px] text-secondary truncate max-w-[240px]" title={extractedName}>
+                                          Detected: <span className="font-medium text-primary">{extractedName}</span>
+                                        </div>
+                                      )}
+                                    {isUnmatched && d.fuzzySuggestion?.id && (
+                                      <div className="flex items-center gap-1.5 text-[10px]">
+                                        <span className="text-muted truncate max-w-[170px]" title={d.fuzzySuggestion.name}>
+                                          Fuzzy: {d.fuzzySuggestion.name} ({d.fuzzySuggestion.score}%)
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSingleMapLedger(row, d.fuzzySuggestion.id)}
+                                          className="font-semibold text-brand-text hover:underline shrink-0"
+                                        >
+                                          Use
+                                        </button>
+                                      </div>
+                                    )}
+                                    <div className="flex items-center gap-2 text-[10px]">
+                                      {(isUnmatched || d.ruleMatch?.source === 'fuzzy_master') && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setCreateLedgerRow(row)}
+                                          className="font-medium text-brand-text hover:underline"
+                                        >
+                                          + Create Ledger
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setCreateRuleRow(row)}
+                                        className="font-medium text-secondary hover:text-primary hover:underline"
+                                      >
+                                        + Create Rule
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <MoneyText amount={d.taxableAmount || 0} />
+                          {!isBank && (
+                            <span className="block text-[10px] text-muted font-mono">
+                              {igst > 0
+                                ? `IGST ₹${igst.toFixed(2)}`
+                                : cgst + sgst > 0
+                                ? `C+S ₹${(cgst + sgst).toFixed(2)}`
+                                : 'No tax'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-bold whitespace-nowrap">
+                          <MoneyText amount={d.totalAmount || 0} />
+                        </td>
+                        <td className="py-2.5 px-3 max-w-xs">
+                          {reasons.length > 0 ? (
+                            <div className="space-y-0.5 text-[11px]">
+                              {reasons.map((err, i) => (
+                                <span
+                                  key={i}
+                                  className={`block font-medium ${
+                                    row.validationState === 'RED'
+                                      ? 'text-status-danger-text'
+                                      : 'text-status-warning-text'
+                                  }`}
+                                >
+                                  • {err}
+                                </span>
+                              ))}
                             </div>
-                          </td>
-                        </tr>
-                      </React.Fragment>
+                          ) : (
+                            <span className="text-[11px] text-status-success-text">Passed audit</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <Badge
+                            variant={
+                              row.validationState === 'GREEN'
+                                ? 'success'
+                                : row.validationState === 'YELLOW'
+                                ? 'warning'
+                                : row.validationState === 'BLUE'
+                                ? 'info'
+                                : 'danger'
+                            }
+                            size="xs"
+                            dot
+                          >
+                            {row.validationState}
+                          </Badge>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <div className="flex justify-end gap-1 flex-wrap">
+                            {canQuickGst && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={() => handleSingleGstFix(row)}
+                                disabled={processing}
+                                leftIcon={<Sparkles className="h-3 w-3 text-status-info-text" />}
+                              >
+                                Fix GST
+                              </Button>
+                            )}
+                            {canQuickMath && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={() => handleSingleMathFix(row)}
+                                disabled={processing}
+                                leftIcon={<Calculator className="h-3 w-3 text-brand-text" />}
+                              >
+                                Fix Total
+                              </Button>
+                            )}
+                            {canQuickMap && missingMastersCount > 0 && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={openMasterResolver}
+                                leftIcon={<Users className="h-3 w-3 text-status-warning-text" />}
+                              >
+                                Map
+                              </Button>
+                            )}
+                            <Button variant="ghost" size="xs" onClick={() => setPreviewRow(row)} leftIcon={<Eye className="h-3 w-3" />}>
+                              View
+                            </Button>
+                            {!isPosted && !row.generatedVoucherId && batch?.status !== 'UPLOADED' && isBank && (
+                              <div className="relative">
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => setOpenBookRowId((prev) => (prev === row.id ? null : row.id))}
+                                  rightIcon={<ChevronDown className="h-3 w-3" />}
+                                  className="border-brand/40 text-brand-text bg-brand-subtle/20 hover:bg-brand-subtle/40"
+                                >
+                                  Book As
+                                </Button>
+                                {openBookRowId === row.id && (
+                                  <>
+                                    <div className="fixed inset-0 z-20" onClick={() => setOpenBookRowId(null)} />
+                                    <div className="absolute right-0 mt-1 w-64 rounded-xl border border-default bg-surface shadow-lg py-1.5 z-30 text-left">
+                                      <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-muted border-b border-subtle">
+                                        {d.bankDirection === 'CREDIT' ? 'Money In (Receipt)' : 'Money Out (Payment)'}
+                                      </div>
+                                      {(d.bankDirection === 'CREDIT'
+                                        ? [
+                                            { label: 'Customer Receipt', desc: 'Settle a customer balance or advance', preset: { mode: 'RECEIPT', ledgerFocus: 'PARTY' } as BankBookingPreset },
+                                            { label: 'Book Income', desc: 'Interest, commission, or other income', preset: { mode: 'RECEIPT', ledgerFocus: 'INCOME' } as BankBookingPreset },
+                                            { label: 'Book Sales (GST)', desc: 'Direct bank sale with Output GST', preset: { mode: 'SALES', ledgerFocus: 'SALES' } as BankBookingPreset },
+                                            { label: 'Receipt with TDS', desc: 'Customer deducted TDS (Sec 194J/194C)', preset: { mode: 'RECEIPT', withTds: true } as BankBookingPreset },
+                                            { label: 'Contra (Cash / Bank)', desc: 'Cash deposit or inter-bank transfer', preset: { mode: 'CONTRA' } as BankBookingPreset },
+                                          ]
+                                        : [
+                                            { label: 'Vendor Payment', desc: 'Pay a supplier bill or advance', preset: { mode: 'PAYMENT', ledgerFocus: 'PARTY' } as BankBookingPreset },
+                                            { label: 'Book Expense', desc: 'Rent, travel, electricity, fees, etc.', preset: { mode: 'PAYMENT', ledgerFocus: 'EXPENSE' } as BankBookingPreset },
+                                            { label: 'Payment with TDS', desc: 'You deducted TDS (Sec 194C/194J/194I)', preset: { mode: 'PAYMENT', withTds: true } as BankBookingPreset },
+                                            { label: 'Contra (Cash / Bank)', desc: 'Cash withdrawal or inter-bank transfer', preset: { mode: 'CONTRA' } as BankBookingPreset },
+                                          ]
+                                      ).map((opt) => (
+                                        <button
+                                          key={opt.label}
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenBookRowId(null);
+                                            setEditPreset(opt.preset);
+                                            setEditRow(row);
+                                          }}
+                                          className="w-full px-3 py-1.5 hover:bg-surface-sunken transition text-left"
+                                        >
+                                          <div className="text-xs font-semibold text-primary">{opt.label}</div>
+                                          <div className="text-[10px] text-muted">{opt.desc}</div>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                            {!isPosted && !row.generatedVoucherId && batch?.status !== 'UPLOADED' && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => {
+                                  setEditPreset(null);
+                                  setEditRow(row);
+                                }}
+                                leftIcon={<Edit3 className="h-3 w-3" />}
+                              >
+                                Edit
+                              </Button>
+                            )}
+                            {!isPosted && !row.generatedVoucherId && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                title="Exclude this row from import"
+                                onClick={() => handleExcludeIds([row.id], `row ${row.rowIndex}`)}
+                                leftIcon={<Ban className="h-3 w-3 text-muted" />}
+                              >
+                                Exclude
+                              </Button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
                     );
-                  })}
+                  })
+                )}
               </tbody>
             </table>
           </div>
+
+          {/* Pagination Bar */}
+          {filteredRows.length > 0 && (
+            <div className="border-t border-subtle px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-muted">
+              <div>
+                Showing <span className="font-semibold text-primary">{(safePage - 1) * pageSize + 1}</span>–
+                <span className="font-semibold text-primary">{Math.min(safePage * pageSize, filteredRows.length)}</span> of{' '}
+                <span className="font-semibold text-primary">{filteredRows.length}</span> rows
+              </div>
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-1.5">
+                  <span>Rows per page:</span>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => setPageSize(Number(e.target.value))}
+                    className="h-7 rounded-md border border-default bg-surface px-1.5 text-xs text-primary"
+                  >
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                  </select>
+                </label>
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    leftIcon={<ChevronLeft className="h-3.5 w-3.5" />}
+                  >
+                    Prev
+                  </Button>
+                  <span className="px-2 font-mono text-primary">
+                    {safePage} / {totalPages}
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    rightIcon={<ChevronRight className="h-3.5 w-3.5" />}
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -778,18 +1468,124 @@ export default function BatchReviewCockpitPage() {
 
       <RowEditorDialog
         open={!!editRow}
-        onOpenChange={(o) => !o && setEditRow(null)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setEditRow(null);
+            setEditPreset(null);
+          }
+        }}
         companyId={activeCompanyId}
         batchId={batchId}
         importType={batch?.importType || 'SALES_REGISTER'}
         row={editRow}
+        bankPreset={editPreset}
         onSaved={async () => {
           await loadBatchDetails();
-          setMessage({ type: 'success', text: 'Row saved and re-validated.' });
+          toast.success('Row saved and re-validated.');
+        }}
+        onSaveAndNext={async () => {
+          const currentId = editRow?.id;
+          await loadBatchDetails();
+          const refreshed = await fetchAllRows();
+          const nextIssue = refreshed.find(
+            (r) =>
+              r.id !== currentId &&
+              !r.generatedVoucherId &&
+              (r.validationState === 'RED' || r.validationState === 'YELLOW'),
+          );
+          if (nextIssue) {
+            setEditRow(nextIssue);
+          } else {
+            setEditRow(null);
+            toast.success('All remaining RED/YELLOW issues resolved!');
+          }
         }}
       />
 
-      <GstFixPreviewDialog open={gstFixOpen} onOpenChange={setGstFixOpen} companyId={activeCompanyId} batchId={batchId} importType={batch?.importType || 'SALES_REGISTER'} onApplied={handleGstFixApplied} />
+      <GstFixPreviewDialog
+        open={gstFixOpen}
+        onOpenChange={(o) => {
+          setGstFixOpen(o);
+          if (!o) setGstFixRowIds(null);
+        }}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        importType={batch?.importType || 'SALES_REGISTER'}
+        filterRowIds={gstFixRowIds}
+        onApplied={handleGstFixApplied}
+      />
+
+      <MathFixPreviewDialog
+        open={!!mathFixRow}
+        onOpenChange={(o) => !o && setMathFixRow(null)}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        row={mathFixRow}
+        onApplied={async () => {
+          await loadBatchDetails();
+          toast.success('Updated invoice total from taxable + tax.');
+        }}
+      />
+
+      <CreateMissingLedgerDialog
+        open={!!createLedgerRow}
+        onOpenChange={(o) => !o && setCreateLedgerRow(null)}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        row={createLedgerRow}
+        scope={batch?.importType || 'BANK_STATEMENT'}
+        onDone={async (msg) => {
+          const list = await apiClient.listLedgers(activeCompanyId);
+          setLedgers((list || []).filter((l: any) => l.isActive !== false));
+          await loadBatchDetails();
+          toast.success(msg);
+        }}
+      />
+
+      <BulkCreateLedgersDialog
+        open={bulkLedgersOpen}
+        onOpenChange={setBulkLedgersOpen}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        rows={selectedIds.size > 0 ? rows.filter((r) => selectedIds.has(r.id)) : rows}
+        scope={batch?.importType || 'BANK_STATEMENT'}
+        onDone={async (msg) => {
+          const list = await apiClient.listLedgers(activeCompanyId);
+          setLedgers((list || []).filter((l: any) => l.isActive !== false));
+          setSelectedIds(new Set());
+          await loadBatchDetails();
+          toast.success(msg);
+        }}
+      />
+
+      <CreateRuleDialog
+        open={!!createRuleRow}
+        onOpenChange={(o) => !o && setCreateRuleRow(null)}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        row={createRuleRow}
+        scope={batch?.importType || 'BANK_STATEMENT'}
+        ledgers={mappableLedgers}
+        onDone={async (msg) => {
+          await loadBatchDetails();
+          toast.success(msg);
+        }}
+      />
+
+      <BulkCreateRulesDialog
+        open={bulkRulesOpen}
+        onOpenChange={setBulkRulesOpen}
+        companyId={activeCompanyId}
+        batchId={batchId}
+        rows={selectedIds.size > 0 ? rows.filter((r) => selectedIds.has(r.id)) : rows}
+        scope={batch?.importType || 'BANK_STATEMENT'}
+        ledgers={mappableLedgers}
+        onDone={async (msg) => {
+          setSelectedIds(new Set());
+          await loadBatchDetails();
+          toast.success(msg);
+        }}
+      />
     </div>
   );
 }

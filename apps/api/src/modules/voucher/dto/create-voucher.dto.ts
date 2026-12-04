@@ -41,6 +41,10 @@ export class CreateVoucherDto {
   @IsString()
   series?: string;
 
+  @IsOptional()
+  @IsString()
+  voucherNumber?: string;
+
   @IsDateString()
   voucherDate!: string;
 

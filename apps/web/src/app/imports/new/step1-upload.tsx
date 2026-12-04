@@ -41,6 +41,8 @@ const IMPORT_TYPES = [
   { value: 'SALES_REGISTER', label: 'Sales Invoices' },
   { value: 'PURCHASE_REGISTER', label: 'Purchase Bills' },
   { value: 'BANK_STATEMENT', label: 'Bank Statement' },
+  { value: 'PARTIES_MASTER', label: 'Parties Master' },
+  { value: 'ITEMS_MASTER', label: 'Items Master' },
 ];
 
 export function Step1Upload({

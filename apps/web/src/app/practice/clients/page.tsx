@@ -34,6 +34,8 @@ export default function ClientsDirectoryPage() {
   const [clients, setClients] = useState<ClientItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [totalItems, setTotalItems] = useState(0);
   const [openOnboardModal, setOpenOnboardModal] = useState(false);
 
   const { page, pageSize, setPage, setPageSize } = useTablePagination({
@@ -41,11 +43,30 @@ export default function ClientsDirectoryPage() {
     defaultPageSize: 25,
   });
 
-  const loadClients = async () => {
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchTerm.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [searchTerm, setPage]);
+
+  const loadClients = async (targetPage = page, targetLimit = pageSize, targetSearch = debouncedSearch) => {
     setLoading(true);
     try {
-      const data = await apiClient.listPracticeClients();
-      setClients(data || []);
+      const data = await apiClient.listPracticeClients({
+        search: targetSearch || undefined,
+        page: targetPage,
+        limit: targetLimit,
+        paginated: true,
+      });
+      if (Array.isArray(data)) {
+        setClients(data);
+        setTotalItems(data.length);
+      } else {
+        setClients(data?.items || []);
+        setTotalItems(data?.total ?? 0);
+      }
     } catch (err: unknown) {
       logger.error('Failed to load practice clients', err);
     } finally {
@@ -54,17 +75,10 @@ export default function ClientsDirectoryPage() {
   };
 
   useEffect(() => {
-    loadClients();
-  }, []);
+    loadClients(page, pageSize, debouncedSearch);
+  }, [page, pageSize, debouncedSearch]);
 
-  const filteredClients = clients.filter((c) => {
-    const term = searchTerm.toLowerCase();
-    return (
-      c.companyName.toLowerCase().includes(term) ||
-      c.clientCode.toLowerCase().includes(term) ||
-      c.primaryContactName.toLowerCase().includes(term)
-    );
-  });
+  const filteredClients = clients;
 
   const columns: ColumnDef<ClientItem>[] = [
     {
@@ -174,7 +188,7 @@ export default function ClientsDirectoryPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={loadClients}
+            onClick={() => loadClients()}
             loading={loading}
             leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
           >
@@ -215,7 +229,7 @@ export default function ClientsDirectoryPage() {
         loading={loading}
         page={page}
         pageSize={pageSize}
-        totalItems={filteredClients.length}
+        totalItems={totalItems}
         onPageChange={setPage}
         onPageSizeChange={setPageSize}
         storageKey="practice_clients"

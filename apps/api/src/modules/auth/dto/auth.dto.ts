@@ -39,7 +39,9 @@ export class LoginDto {
 
 
 export class RefreshTokenDto {
+  // Optional: browser sessions send the refresh token as an httpOnly cookie.
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  refreshToken!: string;
+  refreshToken?: string;
 }

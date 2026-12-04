@@ -11,6 +11,7 @@ import {
   Select,
   formatMoney,
   type SelectOption,
+  toast,
 } from '@platform/ui';
 import { MessageSquare, Mail, Send } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
@@ -62,12 +63,22 @@ export function SendReminderDialog({
         throw new Error('No open invoice found for this party to attach reminder.');
       }
 
-      await apiClient.sendCollectionReminder(undefined, {
+      const result = await apiClient.sendCollectionReminder(undefined, {
         invoiceId,
         channel,
         cadence,
         customMessage: customMessage.trim() || undefined,
       });
+
+      // WhatsApp is sent by the server with the approved reminder template. If it
+      // couldn't be sent (no valid number, customer opted out, WhatsApp not set
+      // up), the API returns a link to send it by hand from the user's WhatsApp.
+      if (result?.whatsappUrl) {
+        toast.info(result.errorMessage ? `${result.errorMessage} Opening WhatsApp so you can send it yourself.` : 'Opening WhatsApp so you can send it yourself.');
+        window.open(result.whatsappUrl, '_blank', 'noopener,noreferrer');
+      } else if (channel === ReminderChannel.WHATSAPP) {
+        toast.success('WhatsApp reminder queued.');
+      }
 
       onSuccess();
       onOpenChange(false);
@@ -139,6 +150,12 @@ export function SendReminderDialog({
             <label className="text-xs font-semibold text-secondary">
               Custom Note (Optional)
             </label>
+            {channel === ReminderChannel.WHATSAPP && (
+              <p className="mt-0.5 text-[11px] text-muted">
+                WhatsApp uses the approved payment-reminder message (invoice number, amount and due date), so this note is
+                not included there.
+              </p>
+            )}
             <div className="mt-1">
               <textarea
                 placeholder="Leave blank to use pre-approved statutory reminder template..."

@@ -9,6 +9,10 @@ import { VoucherService } from '../voucher/voucher.service';
 import { InvoiceService } from '../invoice/invoice.service';
 import { RecurringScheduleOrmEntity } from '../../infrastructure/persistence/entities/recurring-schedule.orm-entity';
 import { PaymentLinkOrmEntity } from '../../infrastructure/persistence/entities/payment-link.orm-entity';
+import { queueMessageDelivery } from '../../infrastructure/outbox/message-outbox';
+import { UNAVAILABLE_CHANNEL_REASON } from '../notification/message-delivery.service';
+import { WhatsAppService } from '../whatsapp/whatsapp.service';
+import { PlanLimitReachedException } from '../billing/entitlement.service';
 import { GatewaySettlementOrmEntity } from '../../infrastructure/persistence/entities/gateway-settlement.orm-entity';
 import { CollectionReminderOrmEntity } from '../../infrastructure/persistence/entities/collection-reminder.orm-entity';
 import { InvoiceOrmEntity } from '../../infrastructure/persistence/entities/invoice.orm-entity';
@@ -53,6 +57,7 @@ export class CollectionsService {
     private readonly uow: UnitOfWorkService,
     private readonly voucherService: VoucherService,
     private readonly invoiceService: InvoiceService,
+    private readonly whatsapp: WhatsAppService,
   ) {}
 
   // ==========================================
@@ -636,9 +641,15 @@ export class CollectionsService {
 
       // SECURITY: when a gateway webhook secret is configured, require and verify
       // an HMAC-SHA256 signature over "<linkId>|<amountPaid>". This prevents a
-      // caller from spoofing a "paid" callback. (Without a configured secret the
-      // endpoint remains an authenticated internal simulation for testing.)
+      // caller from spoofing a "paid" callback. Without a secret the endpoint is
+      // an unsigned simulation, which is only allowed outside production: in
+      // production it fails closed so no one can mark an invoice paid.
       const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET;
+      if (!webhookSecret && process.env.NODE_ENV === 'production') {
+        throw new UnauthorizedException(
+          'Payment callbacks are disabled: PAYMENT_WEBHOOK_SECRET is not configured.',
+        );
+      }
       if (webhookSecret) {
         const expected = crypto
           .createHmac('sha256', webhookSecret)
@@ -1021,7 +1032,8 @@ export class CollectionsService {
         recipient: r.recipient,
         messageBody: r.messageBody,
         status: r.status,
-        sentAt: r.sentAt.toISOString(),
+        sentAt: r.sentAt ? r.sentAt.toISOString() : null,
+        errorMessage: r.errorMessage ?? null,
         createdAt: r.createdAt.toISOString(),
       }));
     });
@@ -1041,10 +1053,13 @@ export class CollectionsService {
         throw new NotFoundException(`Invoice '${dto.invoiceId}' not found.`);
       }
 
-      const recipient =
-        dto.channel === ReminderChannel.WHATSAPP || dto.channel === ReminderChannel.SMS
-          ? invoice.party?.phone || '+91 98765 43210'
-          : invoice.party?.email || 'accounts@party.com';
+      const usesPhone = dto.channel === ReminderChannel.WHATSAPP || dto.channel === ReminderChannel.SMS;
+      const recipient = ((usesPhone ? invoice.party?.phone : invoice.party?.email) || '').trim();
+      if (!recipient) {
+        throw new BadRequestException(
+          `${invoice.party?.name || 'This party'} has no ${usesPhone ? 'phone number' : 'email address'}. Add it to the party first.`,
+        );
+      }
 
       const formattedAmount = Number(invoice.totalAmount).toLocaleString('en-IN', {
         style: 'currency',
@@ -1055,6 +1070,11 @@ export class CollectionsService {
         dto.customMessage ||
         `Dear ${invoice.party?.name || 'Customer'},\nThis is a gentle payment reminder for invoice ${invoice.invoiceNumber} dated ${invoice.invoiceDate} for ${formattedAmount}, due on ${invoice.dueDate}.\nPlease arrange payment at your earliest convenience.`;
 
+      // Email and WhatsApp are queued and sent by the delivery worker (WhatsApp
+      // uses the approved payment-reminder template, so a custom message is not
+      // used there). SMS has no provider yet. If WhatsApp can't be sent, a
+      // click-to-send link is returned so the user can send it themselves.
+      const unavailable = UNAVAILABLE_CHANNEL_REASON[dto.channel];
       const reminder = qr.manager.create(CollectionReminderOrmEntity, {
         tenantId,
         companyId,
@@ -1064,12 +1084,35 @@ export class CollectionsService {
         cadence: dto.cadence,
         recipient,
         messageBody,
-        status: ReminderStatus.SENT,
-        sentAt: new Date(),
+        status: unavailable ? ReminderStatus.SKIPPED : ReminderStatus.QUEUED,
+        errorMessage: unavailable ?? null,
+        sentAt: null,
       });
 
       const saved = await qr.manager.save(CollectionReminderOrmEntity, reminder);
+      if (!unavailable && dto.channel === ReminderChannel.WHATSAPP) {
+        const due = String(invoice.dueDate || '').slice(0, 10);
+        const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+        const q = await this.whatsapp.queueReminder(qr.manager, {
+          tenantId,
+          companyId,
+          invoiceId: invoice.id,
+          phone: recipient,
+          sourceType: 'COLLECTION_REMINDER',
+          sourceId: saved.id,
+          dueNote: due && due < today ? 'overdue' : undefined,
+        });
+        if (!q.queued) {
+          if (q.reason?.startsWith('Monthly WhatsApp limit')) throw new PlanLimitReachedException(q.reason);
+          saved.status = ReminderStatus.SKIPPED;
+          saved.errorMessage = q.reason ?? 'Not sent';
+          await qr.manager.update(CollectionReminderOrmEntity, { id: saved.id }, { status: saved.status, errorMessage: saved.errorMessage });
+        }
+      } else if (!unavailable) {
+        await queueMessageDelivery(qr.manager, tenantId, 'COLLECTION_REMINDER', saved.id);
+      }
 
+      const waNumber = recipient.replace(/\D/g, '');
       return {
         id: saved.id,
         tenantId: saved.tenantId,
@@ -1083,7 +1126,12 @@ export class CollectionsService {
         recipient: saved.recipient,
         messageBody: saved.messageBody,
         status: saved.status,
-        sentAt: saved.sentAt ? saved.sentAt.toISOString() : new Date().toISOString(),
+        sentAt: null,
+        errorMessage: saved.errorMessage ?? null,
+        whatsappUrl:
+          dto.channel === ReminderChannel.WHATSAPP && saved.status === ReminderStatus.SKIPPED
+            ? `https://wa.me/${waNumber.length === 10 ? `91${waNumber}` : waNumber}?text=${encodeURIComponent(messageBody)}`
+            : undefined,
         createdAt: saved.createdAt ? saved.createdAt.toISOString() : new Date().toISOString(),
       };
     });

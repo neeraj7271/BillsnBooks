@@ -24,3 +24,15 @@ export function requireContext(req: any): RequestContext {
   const tenantId = req.tenantId || user.tenantId;
   return { tenantId, userId: user.id, role: user.role };
 }
+
+export function requireSuperAdminContext(req: any): RequestContext {
+  const user = req?.user;
+  if (!user || !user.id || user.role !== 'SUPER_ADMIN') {
+    throw new UnauthorizedException('Authenticated Super Admin context is missing');
+  }
+  return {
+    tenantId: user.tenantId || '',
+    userId: user.id,
+    role: user.role,
+  };
+}

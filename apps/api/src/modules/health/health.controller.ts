@@ -43,6 +43,13 @@ export class HealthController {
       }
     } catch {}
 
+    // -1 means the count could not be read (e.g. the migration has not run).
+    let outboxDepth = -1;
+    try {
+      const rows = await this.dataSource.query('SELECT outbox_pending_count() AS n');
+      outboxDepth = Number(rows?.[0]?.n ?? -1);
+    } catch {}
+
     return [
       '# HELP process_uptime_seconds The process uptime in seconds.',
       '# TYPE process_uptime_seconds gauge',
@@ -62,12 +69,9 @@ export class HealthController {
       '# HELP db_pool_total_connections Total number of database connections in pool.',
       '# TYPE db_pool_total_connections gauge',
       `db_pool_total_connections ${dbPoolTotal}`,
-      '# HELP http_requests_total Total number of HTTP requests processed.',
-      '# TYPE http_requests_total counter',
-      'http_requests_total{status="200"} 4120',
       '# HELP outbox_depth_total Number of pending transactional outbox events.',
       '# TYPE outbox_depth_total gauge',
-      'outbox_depth_total 0',
+      `outbox_depth_total ${outboxDepth}`,
       '',
     ].join('\n');
   }

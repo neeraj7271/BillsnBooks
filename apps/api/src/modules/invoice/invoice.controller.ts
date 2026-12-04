@@ -56,6 +56,24 @@ export class InvoiceController {
     });
   }
 
+  @Get('check-number')
+  async checkConversionNumbers(
+    @Param('companyId') companyId: string,
+    @Query('billNumber') billNumber: string,
+    @Query('voucherNumber') voucherNumber: string,
+    @Query('financialYearId') financialYearId: string,
+    @Request() req: any,
+  ) {
+    const { tenantId } = this.getContext(req);
+    return await this.invoiceService.checkConversionNumbers(
+      tenantId,
+      companyId,
+      billNumber,
+      voucherNumber,
+      financialYearId,
+    );
+  }
+
   @Get(':id')
   async getInvoice(
     @Param('companyId') companyId: string,
@@ -87,14 +105,25 @@ export class InvoiceController {
     return await this.invoiceService.updateInvoice(tenantId, companyId, userId, id, dto);
   }
 
-  @Post(':id/convert-to-tax-invoice')
-  async convertToTaxInvoice(
+  @Get(':id/convert-preview')
+  async previewConversion(
     @Param('companyId') companyId: string,
     @Param('id') id: string,
     @Request() req: any,
   ) {
+    const { tenantId } = this.getContext(req);
+    return await this.invoiceService.previewConversion(tenantId, companyId, id);
+  }
+
+  @Post(':id/convert-to-tax-invoice')
+  async convertToTaxInvoice(
+    @Param('companyId') companyId: string,
+    @Param('id') id: string,
+    @Body() body: { billNumber?: string; voucherNumber?: string; billDate?: string },
+    @Request() req: any,
+  ) {
     const { tenantId, userId } = this.getContext(req);
-    return await this.invoiceService.convertToTaxInvoice(tenantId, companyId, userId, id);
+    return await this.invoiceService.convertToTaxInvoice(tenantId, companyId, userId, id, body);
   }
 
   @Post(':id/promise-to-pay')

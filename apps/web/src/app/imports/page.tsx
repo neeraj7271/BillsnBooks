@@ -189,8 +189,12 @@ export default function ImportsDashboardPage() {
         return (
           <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
             <Link href={batch.status === 'UPLOADED' ? `/imports/new?batchId=${batch.id}` : `/imports/${batch.id}/review`}>
-              <Button variant="outline" size="sm" className="h-8 text-xs shadow-2xs">
-                {batch.status === 'UPLOADED' ? 'Map columns' : 'Review'}
+              <Button variant="outline" size="sm" className="h-8 text-xs shadow-2xs whitespace-nowrap">
+                {batch.status === 'UPLOADED'
+                  ? 'Resume Mapping'
+                  : batch.status === 'COMPLETED' || batch.status === 'POSTED'
+                  ? 'View Posted'
+                  : 'Fix & Review'}
                 <ArrowRight className="h-3.5 w-3.5 ml-1.5" />
               </Button>
             </Link>

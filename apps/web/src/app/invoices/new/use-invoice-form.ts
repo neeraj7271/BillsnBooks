@@ -9,11 +9,16 @@ import { type TemplateStyle } from './invoice-preview-card';
 
 export type ViewMode = 'edit' | 'split' | 'preview';
 
-export function useInvoiceForm() {
+export function useInvoiceForm(opts?: { defaultDirection?: 'SALES' | 'PURCHASE' }) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const cloneFrom = searchParams.get('cloneFrom');
   const mode = searchParams.get('mode');
+  const rawDocType = searchParams.get('docType');
+  const isPurchase =
+    opts?.defaultDirection === 'PURCHASE' ||
+    rawDocType === 'PURCHASE_INVOICE' ||
+    rawDocType === 'PURCHASE_ORDER';
 
   const { activeCompanyId, activeCompany } = useCompany();
 
@@ -45,7 +50,9 @@ export function useInvoiceForm() {
     return d.toISOString().split('T')[0]!;
   });
   const [posStateCode, setPosStateCode] = useState<string>('27');
-  const [documentType, setDocumentType] = useState<string>('TAX_INVOICE');
+  const [documentType, setDocumentType] = useState<string>(
+    opts?.defaultDirection === 'PURCHASE' ? 'PURCHASE_INVOICE' : 'TAX_INVOICE',
+  );
   const [taxClassification, setTaxClassification] = useState<string>('STANDARD_RATED');
   const [isRcm, setIsRcm] = useState<boolean>(false);
   const [notes, setNotes] = useState<string>(
@@ -120,8 +127,9 @@ export function useInvoiceForm() {
   const loadMasters = async () => {
     setLoading(true);
     try {
+      const partyFilter = isPurchase ? 'VENDOR' : 'CUSTOMER';
       const [partiesRes, itemsRes, companiesRes] = await Promise.all([
-        apiClient.listParties(activeCompanyId, 'CUSTOMER'),
+        apiClient.listParties(activeCompanyId, partyFilter),
         apiClient.listItems(activeCompanyId),
         apiClient.listCompanies(),
       ]);
@@ -142,7 +150,17 @@ export function useInvoiceForm() {
         }
       }
 
-      const docTypeParam = searchParams.get('docType');
+      const docTypeParam =
+        rawDocType &&
+        [
+          'TAX_INVOICE',
+          'PROFORMA_INVOICE',
+          'DELIVERY_CHALLAN',
+          'PURCHASE_INVOICE',
+          'PURCHASE_ORDER',
+        ].includes(rawDocType)
+          ? rawDocType
+          : null;
       if (cloneFrom) {
         try {
           const sourceInv = await apiClient.getInvoice(activeCompanyId, cloneFrom);
@@ -220,11 +238,16 @@ export function useInvoiceForm() {
     }
   };
 
-  const handleSelectParty = (partyId: string, partyList = parties) => {
+  const handleSelectParty = (partyId: string, partyList = parties, branchList = branches) => {
     setSelectedPartyId(partyId);
     const p = partyList.find((x) => x.id === partyId);
     if (p) {
-      if (p.billingStateCode) setPosStateCode(p.billingStateCode);
+      if (!isPurchase && p.billingStateCode) {
+        setPosStateCode(p.billingStateCode);
+      } else if (isPurchase) {
+        const b = branchList.find((x) => x.id === selectedBranchId) || branchList[0];
+        if (b?.stateCode) setPosStateCode(b.stateCode);
+      }
       if (p.paymentTermsDays) {
         const d = new Date(invoiceDate);
         d.setDate(d.getDate() + p.paymentTermsDays);
@@ -234,7 +257,10 @@ export function useInvoiceForm() {
   };
 
   const activeBranch = branches.find((b) => b.id === selectedBranchId);
-  const supplierState = activeBranch?.stateCode || '27';
+  const selectedPartyObj = parties.find((p) => p.id === selectedPartyId);
+  const supplierState = isPurchase
+    ? (selectedPartyObj?.billingStateCode || activeBranch?.stateCode || '27')
+    : (activeBranch?.stateCode || '27');
   const isIntraState = supplierState === posStateCode;
   const computedTotals = calculateInvoiceTotals(lineItems, isIntraState);
 
@@ -466,5 +492,6 @@ export function useInvoiceForm() {
     selectedParty,
     displayInvoiceNo,
     fetchNextInvoiceNumber,
+    isPurchase,
   };
 }

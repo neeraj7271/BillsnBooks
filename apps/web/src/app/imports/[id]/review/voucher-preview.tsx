@@ -149,50 +149,68 @@ function Row({ label, value }: { label: string; value: number }) {
 /** The journal entries posting will create (or why it cannot). */
 export function LedgerPostings({ preview }: { preview: any }) {
   if (!preview) return null;
-  if (!preview.voucher) {
+  const vouchers: any[] =
+    Array.isArray(preview.vouchers) && preview.vouchers.length > 0
+      ? preview.vouchers
+      : preview.voucher
+      ? [preview.voucher]
+      : [];
+
+  if (vouchers.length === 0) {
     return (
       <div className="rounded-xl border border-status-danger bg-status-danger-subtle p-3 text-xs text-status-danger-text">
         Cannot build the voucher yet: {preview.voucherError}
       </div>
     );
   }
-  const entries: any[] = preview.voucher.entries || [];
-  const dr = entries.filter((e) => e.side === 'DEBIT').reduce((s, e) => s + e.amount, 0);
-  const cr = entries.filter((e) => e.side === 'CREDIT').reduce((s, e) => s + e.amount, 0);
+
   return (
-    <div className="rounded-xl border border-default bg-surface text-xs overflow-hidden">
-      <div className="px-3 py-2 bg-surface-sunken flex justify-between text-muted">
-        <span className="font-semibold text-secondary">
-          Ledger postings · {String(preview.voucher.voucherType).replace(/_/g, ' ')} voucher
-        </span>
-        <span>FY {preview.voucher.financialYear}</span>
-      </div>
-      <table className="w-full">
-        <thead className="text-muted">
-          <tr>
-            <th className="px-3 py-1.5 text-left font-semibold">Ledger</th>
-            <th className="px-3 py-1.5 text-right font-semibold">Debit</th>
-            <th className="px-3 py-1.5 text-right font-semibold">Credit</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-subtle">
-          {entries.map((e, i) => (
-            <tr key={i}>
-              <td className="px-3 py-1.5 text-primary">
-                {e.side === 'CREDIT' && <span className="text-muted">To </span>}
-                {e.ledgerName}
-              </td>
-              <td className="px-3 py-1.5 text-right">{e.side === 'DEBIT' ? formatMoney(e.amount) : ''}</td>
-              <td className="px-3 py-1.5 text-right">{e.side === 'CREDIT' ? formatMoney(e.amount) : ''}</td>
-            </tr>
-          ))}
-          <tr className="font-semibold text-primary bg-surface-sunken">
-            <td className="px-3 py-1.5">Total</td>
-            <td className="px-3 py-1.5 text-right">{formatMoney(dr)}</td>
-            <td className="px-3 py-1.5 text-right">{formatMoney(cr)}</td>
-          </tr>
-        </tbody>
-      </table>
+    <div className="space-y-2.5">
+      {vouchers.map((v, vIdx) => {
+        const entries: any[] = v.entries || [];
+        const dr = entries.filter((e) => e.side === 'DEBIT').reduce((s, e) => s + e.amount, 0);
+        const cr = entries.filter((e) => e.side === 'CREDIT').reduce((s, e) => s + e.amount, 0);
+        const label =
+          vouchers.length > 1
+            ? `Voucher ${vIdx + 1} of ${vouchers.length} (${vIdx === 0 ? 'Booking' : 'Bank Settlement'})`
+            : 'Ledger postings';
+        return (
+          <div key={vIdx} className="rounded-xl border border-default bg-surface text-xs overflow-hidden">
+            <div className="px-3 py-2 bg-surface-sunken flex justify-between text-muted">
+              <span className="font-semibold text-secondary">
+                {label} · {String(v.voucherType).replace(/_/g, ' ')}
+              </span>
+              <span>FY {v.financialYear}</span>
+            </div>
+            <table className="w-full">
+              <thead className="text-muted">
+                <tr>
+                  <th className="px-3 py-1.5 text-left font-semibold">Ledger</th>
+                  <th className="px-3 py-1.5 text-right font-semibold">Debit</th>
+                  <th className="px-3 py-1.5 text-right font-semibold">Credit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-subtle">
+                {entries.map((e, i) => (
+                  <tr key={i}>
+                    <td className="px-3 py-1.5 text-primary">
+                      {e.side === 'CREDIT' && <span className="text-muted">To </span>}
+                      {e.ledgerName}
+                    </td>
+                    <td className="px-3 py-1.5 text-right">{e.side === 'DEBIT' ? formatMoney(e.amount) : ''}</td>
+                    <td className="px-3 py-1.5 text-right">{e.side === 'CREDIT' ? formatMoney(e.amount) : ''}</td>
+                  </tr>
+                ))}
+                <tr className="font-semibold text-primary bg-surface-sunken">
+                  <td className="px-3 py-1.5">Total</td>
+                  <td className="px-3 py-1.5 text-right">{formatMoney(dr)}</td>
+                  <td className="px-3 py-1.5 text-right">{formatMoney(cr)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        );
+      })}
     </div>
   );
 }

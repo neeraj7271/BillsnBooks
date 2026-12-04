@@ -5,10 +5,14 @@ import {
   ForbiddenException,
   ConflictException,
 } from '@nestjs/common';
+import { ASSIGNABLE_ROLES } from '../../common/auth/assignable-roles';
 import * as crypto from 'crypto';
 import * as argon2 from 'argon2';
 import { DataSource, EntityManager } from 'typeorm';
 import { UnitOfWorkService } from '../../infrastructure/persistence/unit-of-work/unit-of-work.service';
+import { EmailService } from '../email/email.service';
+import { EntitlementService } from '../billing/entitlement.service';
+import { teamInviteEmail } from '../email/email-templates';
 import { UserOrmEntity } from '../../infrastructure/persistence/entities/user.orm-entity';
 import { TenantOrmEntity } from '../../infrastructure/persistence/entities/tenant.orm-entity';
 import { PracticeJobOrmEntity } from '../../infrastructure/persistence/entities/practice-job.orm-entity';
@@ -102,7 +106,52 @@ export class TeamService {
   constructor(
     private readonly uow: UnitOfWorkService,
     private readonly dataSource: DataSource,
+    private readonly email: EmailService,
+    private readonly entitlements: EntitlementService,
   ) {}
+
+  /**
+   * Emails the invitation after it is saved. The link is still returned to the
+   * inviter so they can share it by hand if email is not set up or fails.
+   */
+  private async emailInvitation(inv: TeamInvitationOrmEntity) {
+    const { tenantName, inviterName } = await this.uow.executeInTransaction(async (qr) => {
+      const tenant = await qr.manager.findOne(TenantOrmEntity, { where: { id: inv.tenantId } });
+      const inviter = inv.invitedByUserId
+        ? await qr.manager.findOne(UserOrmEntity, { where: { id: inv.invitedByUserId, tenantId: inv.tenantId } })
+        : null;
+      return {
+        tenantName: tenant?.name || 'your team',
+        inviterName: inviter ? `${inviter.firstName || ''} ${inviter.lastName || ''}`.trim() || null : null,
+      };
+    });
+    const appUrl = (process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '');
+    const content = teamInviteEmail({
+      inviterName,
+      organisationName: tenantName,
+      role: String(inv.invitedRole).replace(/_/g, ' ').toLowerCase(),
+      acceptUrl: `${appUrl}/auth/accept-invite?token=${inv.token}`,
+      expiresAt: new Date(inv.expiresAt),
+    });
+    const result = await this.email.send({ to: [inv.email], ...content });
+    return {
+      emailSent: result.status === 'ACCEPTED',
+      emailStatus: result.status,
+      emailError: result.error,
+    };
+  }
+
+  /**
+   * Roles a firm can give its own members. SUPER_ADMIN is platform staff (it can
+   * act on every tenant) and is never assignable from the team screens.
+   */
+  private assignableRole(role: string | undefined | null): string {
+    const r = String(role || 'STAFF_ACCOUNTANT').toUpperCase();
+    if (!ASSIGNABLE_ROLES.includes(r)) {
+      throw new BadRequestException(`Role must be one of: ${ASSIGNABLE_ROLES.join(', ')}.`);
+    }
+    return r;
+  }
 
   private assertCanManageTeam(role: string) {
     if (!['FIRM_PARTNER', 'FIRM_ADMIN', 'SUPER_ADMIN'].includes(role)) {
@@ -212,7 +261,9 @@ export class TeamService {
     const email = dto.email?.trim().toLowerCase();
     if (!email) throw new BadRequestException('Email is required');
 
-    return this.uow.executeInTransaction(async (qr) => {
+    const saved = await this.uow.executeInTransaction(async (qr) => {
+      // A pending invitation already counts as a user against the plan limit.
+      await this.entitlements.assertCanAdd(qr.manager, tenantId, 'users');
       const existingUser = await qr.manager.findOne(UserOrmEntity, { where: { email } });
       if (existingUser) {
         throw new ConflictException(`A user with email ${email} already exists.`);
@@ -227,7 +278,7 @@ export class TeamService {
           tenantId,
           email,
           name: dto.name?.trim() || null,
-          invitedRole: dto.invitedRole || 'STAFF_ACCOUNTANT',
+          invitedRole: this.assignableRole(dto.invitedRole),
           permissionRoleId: dto.permissionRoleId || null,
           invitedByUserId: inviterId,
           token,
@@ -236,31 +287,37 @@ export class TeamService {
         }),
       );
 
-      return {
-        invitation: inv,
-        inviteLink: `/auth/accept-invite?token=${token}`,
-        smtpConfigured: Boolean(process.env.SMTP_HOST),
-      };
+      return inv;
     });
+
+    return {
+      invitation: saved,
+      inviteLink: `/auth/accept-invite?token=${saved.token}`,
+      ...(await this.emailInvitation(saved)),
+    };
   }
 
   async resendInvitation(tenantId: string, actorRole: string, id: string) {
     this.assertCanManageTeam(actorRole);
-    return this.uow.executeInTransaction(async (qr) => {
+    const saved = await this.uow.executeInTransaction(async (qr) => {
       const repo = qr.manager.getRepository(TeamInvitationOrmEntity);
       const inv = await repo.findOne({ where: { id, tenantId } });
       if (!inv) throw new NotFoundException('Invitation not found');
       inv.token = crypto.randomBytes(24).toString('hex');
       inv.expiresAt = new Date(Date.now() + 7 * 86400000);
       inv.status = 'PENDING';
-      const saved = await repo.save(inv);
-      return { invitation: saved, inviteLink: `/auth/accept-invite?token=${saved.token}` };
+      return repo.save(inv);
     });
+    return {
+      invitation: saved,
+      inviteLink: `/auth/accept-invite?token=${saved.token}`,
+      ...(await this.emailInvitation(saved)),
+    };
   }
 
   async revokeInvitation(tenantId: string, actorRole: string, id: string) {
     this.assertCanManageTeam(actorRole);
-    return this.uow.executeInTransaction(async (qr) => {
+    const saved = await this.uow.executeInTransaction(async (qr) => {
       const repo = qr.manager.getRepository(TeamInvitationOrmEntity);
       const inv = await repo.findOne({ where: { id, tenantId } });
       if (!inv) throw new NotFoundException('Invitation not found');
@@ -302,6 +359,7 @@ export class TeamService {
 
     const passwordHash = await argon2.hash(dto.password);
     return this.uow.executeInTransaction(async (qr) => {
+      await this.entitlements.assertCanAdd(qr.manager, tenantId, 'users');
       const dup = await qr.manager.findOne(UserOrmEntity, { where: { email } });
       if (dup) throw new ConflictException('Email already registered');
 
@@ -313,7 +371,7 @@ export class TeamService {
           firstName: dto.firstName || 'Team',
           lastName: dto.lastName || 'Member',
           passwordHash,
-          role: (dto.role || 'STAFF_ACCOUNTANT') as any,
+          role: this.assignableRole(dto.role) as any,
           permissionRoleId: dto.permissionRoleId || null,
           userKind: 'FIRM_COLLEAGUE',
           weeklyCapacityHours: dto.weeklyCapacityHours ?? 40,
@@ -349,11 +407,18 @@ export class TeamService {
 
       if (dto.firstName !== undefined) user.firstName = dto.firstName;
       if (dto.lastName !== undefined) user.lastName = dto.lastName;
-      if (dto.role !== undefined) user.role = dto.role as any;
+      if (user.role === 'SUPER_ADMIN' && actorRole !== 'SUPER_ADMIN') {
+        throw new ForbiddenException('Platform administrator accounts can only be changed by platform administrators.');
+      }
+      if (dto.role !== undefined) user.role = this.assignableRole(dto.role) as any;
       if (dto.permissionRoleId !== undefined) user.permissionRoleId = dto.permissionRoleId;
       if (dto.jobRoleIds !== undefined) user.jobRoleIds = dto.jobRoleIds;
       if (dto.weeklyCapacityHours !== undefined) user.weeklyCapacityHours = dto.weeklyCapacityHours;
       if (dto.hourlyCostRate !== undefined) user.hourlyCostRate = dto.hourlyCostRate;
+      if (dto.isActive === true && !user.isActive) {
+        // Reactivating a member uses a seat again.
+        await this.entitlements.assertCanAdd(qr.manager, tenantId, 'users');
+      }
       if (dto.isActive !== undefined) user.isActive = dto.isActive;
 
       const saved = await repo.save(user);

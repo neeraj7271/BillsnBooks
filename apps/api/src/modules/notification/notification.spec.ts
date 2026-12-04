@@ -106,11 +106,24 @@ describe('Notification Engine Unit Tests', () => {
       expect(updated.rules[0].dispatchTime).toBe('10:00:00');
     });
 
-    it('should create and log test notifications across channels', async () => {
+    it('records a WhatsApp test as SKIPPED: WhatsApp is tested by sending a real invoice', async () => {
       const testResult = await service.sendTestNotification('tenant-1', 'comp-1', 'user-1', 'WHATSAPP');
-      expect(testResult.success).toBe(true);
-      expect(testResult.message).toContain('WHATSAPP');
-      expect(mockManager.save).toHaveBeenCalledTimes(2); // Notification + Dispatch Log
+      expect(testResult.success).toBe(false);
+      expect(testResult.status).toBe('SKIPPED');
+      expect(testResult.message).toContain('WhatsApp');
+      expect(mockManager.save).toHaveBeenCalledTimes(2); // Notification + Dispatch Log, no outbox event
+      const log = mockManager.save.mock.calls[1][1];
+      expect(log.status).toBe('SKIPPED');
+    });
+
+    it('queues an EMAIL test to the user and writes an outbox event', async () => {
+      mockManager.findOne.mockResolvedValue({ id: 'user-1', email: 'me@firm.in' });
+      const testResult = await service.sendTestNotification('tenant-1', 'comp-1', 'user-1', 'EMAIL');
+      expect(testResult.status).toBe('QUEUED');
+      expect(testResult.message).toContain('me@firm.in');
+      const saved = mockManager.save.mock.calls.map((c: any[]) => c[1]);
+      expect(saved.find((e: any) => e.channel === 'EMAIL')?.status).toBe('QUEUED');
+      expect(saved.find((e: any) => e.eventType === 'MESSAGE_DELIVERY_REQUESTED')).toBeTruthy();
     });
   });
 
@@ -118,6 +131,7 @@ describe('Notification Engine Unit Tests', () => {
     let mockUow: any;
     let mockManager: any;
     let scheduler: NotificationSchedulerService;
+    let whatsappMock: { queueReminder: jest.Mock };
 
     beforeEach(() => {
       mockManager = {
@@ -129,7 +143,64 @@ describe('Notification Engine Unit Tests', () => {
       mockUow = {
         executeInTransaction: jest.fn(async (cb) => cb({ manager: mockManager })),
       };
-      scheduler = new NotificationSchedulerService(mockUow);
+      whatsappMock = { queueReminder: jest.fn(async () => ({ queued: true, messageId: 'wa-1' })) };
+      scheduler = new NotificationSchedulerService(mockUow, whatsappMock as any);
+    });
+
+    const invoiceDueIn3Days = () => ({
+      id: 'inv-123',
+      invoiceNumber: 'INV-2026-001',
+      dueDate: '2026-11-20',
+      totalAmount: 59000,
+      party: { name: 'Acme Corp', email: 'billing@acme.com', phone: '9876543210' },
+    });
+
+    const mockScan = (rule: Record<string, unknown>) => {
+      mockManager.find.mockImplementation((entity: any) => {
+        const name = entity.name || '';
+        if (name === 'NotificationSettingOrmEntity') {
+          return [{ eventType: NotificationType.INVOICE_DUE_UPCOMING, isEnabled: true, offsetsDays: [3], ...rule }];
+        }
+        if (name === 'InvoiceOrmEntity') return [invoiceDueIn3Days()];
+        return [];
+      });
+      // findOne: the default user lookup returns a user; the duplicate check returns nothing.
+      mockManager.findOne.mockImplementation(async (entity: any) =>
+        entity.name === 'UserOrmEntity' ? { id: 'user-admin' } : null,
+      );
+    };
+    const savedEntities = () => mockManager.save.mock.calls.map((c: any[]) => c[1]);
+
+    afterEach(() => {
+      delete process.env.AUTO_CUSTOMER_REMINDERS;
+    });
+
+    it('skips customer email while AUTO_CUSTOMER_REMINDERS is off, but still raises the in-app alert', async () => {
+      mockScan({ enableInApp: true, enableEmail: true });
+      const summary = await scheduler.scanAndDispatchScheduledNotifications('tenant-1', 'comp-1', '2026-11-17');
+      expect(summary.dispatchedAlerts).toBe(1);
+      expect(summary.queuedMessages).toBe(0);
+      expect(summary.skippedMessages).toBe(1);
+      const email = savedEntities().find((e: any) => e.channel === 'EMAIL');
+      expect(email.status).toBe('SKIPPED');
+      expect(email.errorMessage).toContain('AUTO_CUSTOMER_REMINDERS');
+      expect(savedEntities().find((e: any) => e.eventType === 'MESSAGE_DELIVERY_REQUESTED')).toBeUndefined();
+    });
+
+    it('queues customer email through the outbox when AUTO_CUSTOMER_REMINDERS=true', async () => {
+      process.env.AUTO_CUSTOMER_REMINDERS = 'true';
+      mockScan({ enableInApp: false, enableEmail: true, enableWhatsapp: true });
+      const summary = await scheduler.scanAndDispatchScheduledNotifications('tenant-1', 'comp-1', '2026-11-17');
+      expect(summary.queuedMessages).toBe(2); // email + WhatsApp (handed to WhatsAppService)
+      expect(summary.skippedMessages).toBe(0);
+      const email = savedEntities().find((e: any) => e.channel === 'EMAIL');
+      expect(email).toMatchObject({ status: 'QUEUED', recipientAddress: 'billing@acme.com' });
+      expect(savedEntities().find((e: any) => e.channel === 'WHATSAPP')?.status).toBe('QUEUED');
+      expect(whatsappMock.queueReminder).toHaveBeenCalledWith(
+        mockManager,
+        expect.objectContaining({ sourceType: 'DISPATCH_LOG', invoiceId: 'inv-123' }),
+      );
+      expect(savedEntities().find((e: any) => e.eventType === 'MESSAGE_DELIVERY_REQUESTED')).toBeTruthy();
     });
 
     it('should scan upcoming invoices and dispatch alerts matching configured offsets', async () => {
@@ -166,8 +237,10 @@ describe('Notification Engine Unit Tests', () => {
         return [];
       });
 
-      // No duplicate log exists
-      mockManager.findOne.mockResolvedValue(null);
+      // Default user found; no duplicate log exists
+      mockManager.findOne.mockImplementation(async (entity: any) =>
+        entity.name === 'UserOrmEntity' ? { id: 'user-admin' } : null,
+      );
 
       const summary = await scheduler.scanAndDispatchScheduledNotifications(
         'tenant-1',
@@ -178,7 +251,7 @@ describe('Notification Engine Unit Tests', () => {
       expect(summary.scannedInvoices).toBe(1);
       expect(summary.dispatchedAlerts).toBe(1);
       expect(summary.skippedDuplicates).toBe(0);
-      expect(summary.details[0]).toContain('Invoice INV-2026-001');
+      expect(summary.details[0]).toContain('invoice INV-2026-001');
     });
 
     it('should skip duplicate dispatch if alert already sent today for offset', async () => {
@@ -208,8 +281,10 @@ describe('Notification Engine Unit Tests', () => {
         return [];
       });
 
-      // Existing log exists (already sent today)
-      mockManager.findOne.mockResolvedValue({ id: 'existing-log-01' });
+      // Default user found; an alert for this invoice + rule + offset already exists
+      mockManager.findOne.mockImplementation(async (entity: any) =>
+        entity.name === 'UserOrmEntity' ? { id: 'user-admin' } : { id: 'existing-log-01' },
+      );
 
       const summary = await scheduler.scanAndDispatchScheduledNotifications(
         'tenant-1',

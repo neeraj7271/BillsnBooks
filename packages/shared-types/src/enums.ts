@@ -76,6 +76,8 @@ export enum OutboxStatus {
 }
 
 export enum OutboxEventType {
+  /** Deliver one queued message (notification dispatch log or collection reminder). */
+  MESSAGE_DELIVERY_REQUESTED = 'MESSAGE_DELIVERY_REQUESTED',
   VOUCHER_CREATED = 'VOUCHER_CREATED',
   VOUCHER_POSTED = 'VOUCHER_POSTED',
   VOUCHER_REVERSED = 'VOUCHER_REVERSED',
@@ -148,6 +150,14 @@ export enum DocumentType {
   TAX_INVOICE = 'TAX_INVOICE',
   PROFORMA_INVOICE = 'PROFORMA_INVOICE',
   DELIVERY_CHALLAN = 'DELIVERY_CHALLAN',
+  /** Purchase bill / supplier tax invoice: posts PURCHASE voucher and Input GST (ITC). */
+  PURCHASE_INVOICE = 'PURCHASE_INVOICE',
+  /** Non-posting procurement order sent to a vendor; convertible to PURCHASE_INVOICE. */
+  PURCHASE_ORDER = 'PURCHASE_ORDER',
+  /** Sales-side Sec 34 note: reduces a supply already invoiced (return, discount, correction). */
+  CREDIT_NOTE = 'CREDIT_NOTE',
+  /** Purchase return raised on a vendor: reduces a purchase already booked. */
+  DEBIT_NOTE = 'DEBIT_NOTE',
 }
 
 export enum TaxClassification {
@@ -183,6 +193,8 @@ export enum NotificationType {
   PERIOD_LOCKED = 'PERIOD_LOCKED',
   PERIOD_LOCK_APPROACHING = 'PERIOD_LOCK_APPROACHING',
   TEST_NOTIFICATION = 'TEST_NOTIFICATION',
+  /** BillsnBooks support replied to the user's ticket. */
+  SUPPORT_REPLY = 'SUPPORT_REPLY',
 }
 
 export enum RecurringFrequency {
@@ -233,7 +245,10 @@ export enum ReminderCadence {
 
 export enum ReminderStatus {
   QUEUED = 'QUEUED',
+  /** Accepted by the delivery provider (not proof the recipient received it). */
   SENT = 'SENT',
   FAILED = 'FAILED',
+  /** Not sent on purpose: no recipient, channel not set up, or auto-send off. */
+  SKIPPED = 'SKIPPED',
 }
 

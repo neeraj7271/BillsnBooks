@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Calendar } from 'lucide-react';
 import { ReportPage, MoneyText, DataTable, DateRangePicker, type ColumnDef } from '@platform/ui';
-import { apiClient } from '@/lib/api-client';
+import { apiClient, apiFetch } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { useTablePagination } from '@/hooks/use-table-pagination';
 import { ShareDialog } from '../share-dialog';
@@ -43,11 +43,8 @@ export default function CustomerSalesPage() {
   }, [fromDate, toDate, activeCompanyId]);
 
   const downloadFormat = async (format: 'xlsx' | 'html') => {
-    const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
-    const res = await fetch(
-      `${base}/v1/companies/${activeCompanyId}/reports/CUSTOMER_SALES/export?format=${format}&fromDate=${fromDate}&toDate=${toDate}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+    const res = await apiFetch(
+      `/v1/companies/${activeCompanyId}/reports/CUSTOMER_SALES/export?format=${format}&fromDate=${fromDate}&toDate=${toDate}`,
     );
     if (!res.ok) throw new Error('Export failed');
     const blob = await res.blob();

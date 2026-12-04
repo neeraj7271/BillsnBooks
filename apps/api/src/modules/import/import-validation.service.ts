@@ -1,7 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { validateGstin, isValidStateCode, INDIAN_GST_STATES } from '@platform/gst-rules';
 import { RiskApprovalState, ColumnMappingConfig, ParsedRowData } from '@platform/shared-types';
 import { Decimal } from 'decimal.js';
+import { MappingRuleOrmEntity } from '../../infrastructure/persistence/entities/mapping-rule.orm-entity';
+import { RuleEngineService } from '../rule-engine/rule-engine.service';
+import { RuleScope } from '../rule-engine/rule-engine.types';
 
 export interface ValidatedRowResult {
   rowIndex: number;
@@ -28,10 +31,16 @@ export interface ValidationExtras {
   lockedPeriods?: Array<{ start: string; end: string; name: string }>;
   /** Bank statement imports: the bank ledger the statement belongs to. */
   bankLedgerId?: string | null;
+  /** Preloaded active mapping rules for the company & import scope. */
+  mappingRules?: MappingRuleOrmEntity[];
 }
 
 /** Reserved raw-data key holding a ledger chosen manually by the user. */
 export const LEDGER_OVERRIDE_KEY = '__ledgerId';
+export const BANK_BOOKING_MODE_KEY = '__bankBookingMode';
+export const BANK_SPLITS_KEY = '__bankSplits';
+export const BANK_GST_KEY = '__bankGst';
+export const BANK_PARTY_LEDGER_KEY = '__bankPartyLedgerId';
 
 export const STATUTORY_GST_SLABS = [0, 0.1, 0.25, 1.5, 3, 5, 12, 18, 28, 40];
 export const ROUND_OFF_TOLERANCE = 1.0;
@@ -138,6 +147,8 @@ export function parseStateCode(input: string): string | null {
 
 @Injectable()
 export class ImportValidationService {
+  constructor(@Optional() private readonly ruleEngine?: RuleEngineService) {}
+
   /**
    * Parse and validate a single row against accounting and GST rules.
    *
@@ -346,13 +357,59 @@ export class ImportValidationService {
       parsedData.dedupeKey = [importType || 'SALES_REGISTER', voucherNumber.toUpperCase().replace(/\s+/g, ''), isPurchase ? parsedData.partyGstin || normalizePartyName(partyName) : ''].join('|');
     }
 
+    const bankSplits = isBank && Array.isArray(rawRow[BANK_SPLITS_KEY]) ? rawRow[BANK_SPLITS_KEY] : null;
+    const bankBookingMode = isBank && rawRow[BANK_BOOKING_MODE_KEY] ? String(rawRow[BANK_BOOKING_MODE_KEY]) : null;
+    const bankGst = isBank && rawRow[BANK_GST_KEY] ? rawRow[BANK_GST_KEY] : null;
+    const bankPartyLedgerId = isBank && rawRow[BANK_PARTY_LEDGER_KEY] ? String(rawRow[BANK_PARTY_LEDGER_KEY]) : null;
+    if (bankBookingMode) (parsedData as any).bankBookingMode = bankBookingMode;
+    if (bankSplits) (parsedData as any).bankSplits = bankSplits;
+    if (bankGst) (parsedData as any).bankGst = bankGst;
+    if (bankPartyLedgerId) (parsedData as any).bankPartyLedgerId = bankPartyLedgerId;
+
+    if (bankPartyLedgerId) {
+      if (extras.allowedLedgerIds && !extras.allowedLedgerIds.has(bankPartyLedgerId)) {
+        errorReasons.push('The party ledger chosen for this bank row does not belong to this company.');
+      } else if (extras.bankLedgerId && bankPartyLedgerId === extras.bankLedgerId) {
+        errorReasons.push('The party ledger cannot be the bank account itself.');
+      }
+    }
+
     // 9. Ledger matching
     let matchedLedgerId: string | null = null;
     let matchedLedgerName: string | null = null;
     let matchProblem: string | null = null;
 
     const override = rawRow[LEDGER_OVERRIDE_KEY];
-    if (override) {
+    if (isBank && bankSplits && bankSplits.length > 0) {
+      let grossSum = new Decimal(0);
+      let tdsSum = new Decimal(0);
+      for (let idx = 0; idx < bankSplits.length; idx++) {
+        const sp = bankSplits[idx] || {};
+        if (!sp.ledgerId || (extras.allowedLedgerIds && !extras.allowedLedgerIds.has(sp.ledgerId))) {
+          errorReasons.push(`Split line #${idx + 1} has an invalid or missing ledger.`);
+        } else if (extras.bankLedgerId && sp.ledgerId === extras.bankLedgerId) {
+          errorReasons.push(`Split line #${idx + 1} cannot target the bank account itself.`);
+        }
+        const spAmt = new Decimal(sp.amount || 0);
+        const spTds = new Decimal(sp.tdsAmount || 0);
+        if (spAmt.lte(0)) errorReasons.push(`Split line #${idx + 1} amount must be greater than zero.`);
+        if (spTds.lt(0)) errorReasons.push(`Split line #${idx + 1} TDS cannot be negative.`);
+        if (spTds.gt(0) && (!sp.tdsLedgerId || (extras.allowedLedgerIds && !extras.allowedLedgerIds.has(sp.tdsLedgerId)))) {
+          errorReasons.push(`Split line #${idx + 1} requires a valid TDS ledger.`);
+        }
+        grossSum = grossSum.plus(spAmt);
+        tdsSum = tdsSum.plus(spTds);
+      }
+      const netSum = grossSum.minus(tdsSum);
+      const diff = netSum.minus(total).abs();
+      if (diff.gt(0.01)) {
+        errorReasons.push(
+          `Split net allocation (₹${netSum.toFixed(2)}) does not match bank amount (₹${total.toFixed(2)}). Difference: ₹${diff.toFixed(2)}.`,
+        );
+      }
+      matchedLedgerId = bankSplits[0]?.ledgerId || null;
+      matchedLedgerName = matchedLedgerId ? knownLedgers.find((l) => l.id === matchedLedgerId)?.name || null : null;
+    } else if (override) {
       if (extras.allowedLedgerIds && !extras.allowedLedgerIds.has(override)) {
         errorReasons.push('The ledger chosen for this row does not belong to this company.');
       } else {
@@ -360,18 +417,66 @@ export class ImportValidationService {
         matchedLedgerName = knownLedgers.find((l) => l.id === override)?.name || null;
       }
     } else if (isBank) {
-      const text = ` ${normalizePartyName(`${narration} ${partyName}`)} `;
-      const hits = new Map<string, PartyLedgerLookup>();
-      for (const l of knownLedgers) {
-        const n = normalizePartyName(l.name);
-        if (n.length >= 4 && text.includes(` ${n} `)) hits.set(l.id, l);
+      const rawNarration = [narration, partyName].filter(Boolean).join(' ').trim();
+      if (this.ruleEngine && rawNarration) {
+        const res = this.ruleEngine.resolveSync(
+          {
+            scope: 'BANK_STATEMENT',
+            fieldType: 'ledger',
+            rawText: rawNarration,
+            direction: parsedData.bankDirection,
+            amount: total.toNumber(),
+          },
+          extras.mappingRules || [],
+          knownLedgers,
+          extras.allowedLedgerIds,
+        );
+        if (res.matched && res.actions.targetLedgerId) {
+          matchedLedgerId = res.actions.targetLedgerId;
+          matchedLedgerName =
+            res.actions.targetLedgerName ||
+            knownLedgers.find((l) => l.id === res.actions.targetLedgerId)?.name ||
+            null;
+          if (!bankBookingMode && res.actions.bookingMode) {
+            const mode = res.actions.bookingMode;
+            if (!(mode === 'SALES' && parsedData.bankDirection !== 'CREDIT')) {
+              (parsedData as any).bankBookingMode = mode;
+            }
+          }
+          if (
+            !bankPartyLedgerId &&
+            res.actions.partyLedgerId &&
+            (!extras.allowedLedgerIds || extras.allowedLedgerIds.has(res.actions.partyLedgerId)) &&
+            res.actions.partyLedgerId !== extras.bankLedgerId
+          ) {
+            (parsedData as any).bankPartyLedgerId = res.actions.partyLedgerId;
+          }
+          (parsedData as any).ruleMatch = {
+            source: res.source,
+            confidence: res.confidence,
+            ruleId: res.ruleId,
+            extractedKey: res.extractedKey,
+          };
+        } else {
+          if (res.extractedKey) (parsedData as any).extractedKey = res.extractedKey;
+          if (res.suggestedLedger) (parsedData as any).fuzzySuggestion = res.suggestedLedger;
+        }
       }
-      if (hits.size === 1) {
-        const [l] = [...hits.values()];
-        matchedLedgerId = l.id;
-        matchedLedgerName = l.name;
-      } else {
-        matchProblem = hits.size > 1 ? 'Narration matches more than one party — choose the account for this transaction.' : 'Choose the account (party / expense / income) for this transaction.';
+      if (!matchedLedgerId) {
+        const text = ` ${normalizePartyName(`${narration} ${partyName}`)} `;
+        const hits = new Map<string, PartyLedgerLookup>();
+        for (const l of knownLedgers) {
+          const n = normalizePartyName(l.name);
+          if (n.length >= 4 && text.includes(` ${n} `)) hits.set(l.id, l);
+        }
+        if (hits.size === 1) {
+          const [l] = [...hits.values()];
+          matchedLedgerId = l.id;
+          matchedLedgerName = l.name;
+          (parsedData as any).ruleMatch = { source: 'exact_master', confidence: 0.9, ruleId: null };
+        } else {
+          matchProblem = hits.size > 1 ? 'Narration matches more than one party — choose the account for this transaction.' : 'Choose the account (party / expense / income) for this transaction.';
+        }
       }
     } else if (partyName || parsedData.partyGstin) {
       const byGstin = parsedData.partyGstin ? knownLedgers.filter((l) => l.gstin && l.gstin.toUpperCase() === parsedData.partyGstin) : [];
@@ -384,9 +489,39 @@ export class ImportValidationService {
         matchedLedgerName = distinct[0].name;
       } else if (distinct.length > 1) {
         matchProblem = `More than one ledger matches '${partyName}'. Choose the right one.`;
+      } else if (this.ruleEngine && (partyName || parsedData.partyGstin)) {
+        const scope = (importType === 'PURCHASE_REGISTER' ? 'PURCHASE_REGISTER' : 'SALES_REGISTER') as RuleScope;
+        const res = this.ruleEngine.resolveSync(
+          {
+            scope,
+            fieldType: 'ledger',
+            rawText: partyName || parsedData.partyGstin || '',
+          },
+          extras.mappingRules || [],
+          knownLedgers,
+          extras.allowedLedgerIds,
+        );
+        if (res.matched && res.actions.targetLedgerId) {
+          matchedLedgerId = res.actions.targetLedgerId;
+          matchedLedgerName =
+            res.actions.targetLedgerName ||
+            knownLedgers.find((l) => l.id === res.actions.targetLedgerId)?.name ||
+            null;
+          (parsedData as any).ruleMatch = {
+            source: res.source,
+            confidence: res.confidence,
+            ruleId: res.ruleId,
+            extractedKey: res.extractedKey,
+          };
+        } else {
+          matchProblem = `Party '${partyName}' not found — create it from "Missing masters" or map it to a ledger.`;
+        }
       } else {
         matchProblem = `Party '${partyName}' not found — create it from "Missing masters" or map it to a ledger.`;
       }
+    }
+    if (isBank && bankBookingMode === 'SALES' && parsedData.bankDirection !== 'CREDIT') {
+      errorReasons.push('Direct Bank Sale can only be booked for money-in (Deposit/Credit) transactions.');
     }
     if (isBank && !extras.bankLedgerId) {
       errorReasons.push('Choose which bank account this statement belongs to.');

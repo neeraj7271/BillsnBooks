@@ -1,9 +1,11 @@
 import React from 'react';
+import { brandingAssetUrl } from './types';
 import { DateText, MoneyText, QrCode } from '@platform/ui';
 import { CheckCircle2 } from 'lucide-react';
 import { numberToIndianWords } from '@/lib/number-to-words';
 import { INDIAN_GST_STATES } from '@platform/shared-types';
 import type { InvoiceTemplateProps } from './types';
+import { getDocumentTemplateLabels } from './doc-labels';
 import '@/app/invoices/print.css';
 
 export function TallyClassicTemplate({ invoice, company, settings }: InvoiceTemplateProps) {
@@ -37,15 +39,16 @@ export function TallyClassicTemplate({ invoice, company, settings }: InvoiceTemp
     : 'Registered Office Address';
 
   // Branding, Signature, QR and Terms Settings
-  const logoUrl = settings?.['branding.logo_url'] || company?.logoUrl || null;
-  const signatureUrl = settings?.['branding.signature_url'] || null;
+  const logoUrl = brandingAssetUrl(settings?.['branding.logo_url'] || company?.logoUrl);
+  const signatureUrl = brandingAssetUrl(settings?.['branding.signature_url']);
   const signatureType = settings?.['branding.signature_type'] || (signatureUrl ? 'IMAGE' : 'IMAGE');
   const dscSignerName = settings?.['branding.dsc_signer_name'] || 'Authorised Signatory';
   const dscDesignation = settings?.['branding.dsc_designation'] || 'Authorised Signatory';
   const dscCertDetails = settings?.['branding.dsc_cert_details'] || 'Class-3 Digital Signature Certificate';
   const showSignature = settings?.['document.show_signature'] !== false;
   const showQrCode = settings?.['document.show_qr_code'] !== false;
-  const upiId = settings?.['document.upi_id'] || 'acme@hdfcbank';
+  // Only the business's own UPI ID: never a placeholder, or customers could pay the wrong account.
+  const upiId: string = String(settings?.['document.upi_id'] || '').trim();
   const termsAndConditions =
     settings?.['document.terms_and_conditions'] ||
     '1. Goods once sold will not be taken back.\n2. Interest @ 18% p.a. will be charged if payment is overdue.\n3. Subject to local jurisdiction.';
@@ -59,18 +62,17 @@ export function TallyClassicTemplate({ invoice, company, settings }: InvoiceTemp
 
   const amountInWords = numberToIndianWords(invoice.totalAmount);
   const taxInWords = numberToIndianWords(totalTax);
+  const docLabels = getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered);
 
   return (
     <div className="w-full bg-surface text-primary border-2 border-strong font-sans text-[11px] select-text print:bg-white print:text-black">
       {/* Title Header */}
       <div className="border-b-2 border-strong py-1.5 px-2 text-center relative bg-surface-sunken print:bg-white">
         <h1 className="text-sm font-black uppercase tracking-wider text-primary font-serif">
-          {isCompanyGstRegistered ? 'Tax Invoice' : 'Invoice'}
+          {docLabels.title}
         </h1>
         <span className="text-[9px] text-secondary uppercase font-semibold block">
-          {isCompanyGstRegistered
-            ? '(Issued under Rule 46 of the CGST Rules, 2017 — Original for Recipient)'
-            : '(Commercial Invoice — Original for Recipient)'}
+          {docLabels.subtitle}
         </span>
       </div>
 
@@ -83,6 +85,9 @@ export function TallyClassicTemplate({ invoice, company, settings }: InvoiceTemp
               <img
                 src={logoUrl}
                 alt={companyName}
+                onError={(e) => {
+                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                }}
                 className="h-20 w-20 max-h-[82px] max-w-[82px] object-contain shrink-0 self-center"
               />
             )}
@@ -427,18 +432,17 @@ export function TallyClassicTemplate({ invoice, company, settings }: InvoiceTemp
         <div className="p-2 space-y-1.5 flex flex-col justify-between">
           <div className="flex items-start justify-between gap-2">
             <div className="space-y-0.5">
-              <span className="text-[9px] font-bold uppercase text-secondary block">
-                Company's Bank Details:
-              </span>
-              <div className="text-[10px] font-mono space-y-0.5">
-                <div><span className="font-bold">Bank Name:</span> HDFC Bank Limited</div>
-                <div><span className="font-bold">A/c No.:</span> 50200012345678</div>
-                <div><span className="font-bold">Branch & IFS Code:</span> Nariman Point & HDFC0000060</div>
-                {upiId && <div><span className="font-bold">UPI ID:</span> {upiId}</div>}
-              </div>
+              {upiId && (
+                <>
+                  <span className="text-[9px] font-bold uppercase text-secondary block">Payment Details:</span>
+                  <div className="text-[10px] font-mono space-y-0.5">
+                    <div><span className="font-bold">UPI ID:</span> {upiId}</div>
+                  </div>
+                </>
+              )}
             </div>
 
-            {showQrCode && (
+            {showQrCode && upiId && (
               <div className="text-center shrink-0 flex flex-col items-center">
                 <QrCode value={upiUri} size={64} className="border border-default p-0.5 bg-white" />
                 <span className="text-[7.5px] font-bold text-secondary uppercase mt-0.5">Scan to Pay UPI</span>

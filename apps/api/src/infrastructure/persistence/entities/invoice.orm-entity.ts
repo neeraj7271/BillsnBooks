@@ -253,6 +253,22 @@ export class InvoiceOrmEntity {
   @Column({ name: 'tax_rate_sources_snapshot', type: 'jsonb', nullable: true })
   taxRateSourcesSnapshot?: Record<string, any>;
 
+  // Credit / debit notes only: the posted document this note adjusts.
+  @Column({ name: 'original_voucher_id', type: 'uuid', nullable: true })
+  originalVoucherId?: string | null;
+
+  @Column({ name: 'original_invoice_id', type: 'uuid', nullable: true })
+  originalInvoiceId?: string | null;
+
+  @Column({ name: 'original_document_number', type: 'varchar', length: 100, nullable: true })
+  originalDocumentNumber?: string | null;
+
+  @Column({ name: 'original_document_date', type: 'date', nullable: true })
+  originalDocumentDate?: string | null;
+
+  @Column({ name: 'note_reason', type: 'varchar', length: 100, nullable: true })
+  noteReason?: string | null;
+
   @OneToMany(() => InvoiceItemOrmEntity, (item) => item.invoice, { cascade: true })
   items!: InvoiceItemOrmEntity[];
 

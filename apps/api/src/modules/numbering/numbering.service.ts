@@ -495,15 +495,19 @@ export class NumberingService {
     const defaultCode =
       dto.docType === 'TAX_INVOICE'
         ? 'INV'
-        : dto.docType === 'CREDIT_NOTE'
-          ? 'CN'
-          : dto.docType === 'DEBIT_NOTE'
-            ? 'DN'
-            : dto.docType === 'PROFORMA_INVOICE'
-              ? 'PI'
-              : dto.docType === 'DELIVERY_CHALLAN'
-                ? 'DC'
-                : 'DOC';
+        : dto.docType === 'PURCHASE_INVOICE'
+          ? 'PB'
+          : dto.docType === 'PURCHASE_ORDER'
+            ? 'PO'
+            : dto.docType === 'CREDIT_NOTE'
+              ? 'CN'
+              : dto.docType === 'DEBIT_NOTE'
+                ? 'DN'
+                : dto.docType === 'PROFORMA_INVOICE'
+                  ? 'PI'
+                  : dto.docType === 'DELIVERY_CHALLAN'
+                    ? 'DC'
+                    : 'DOC';
 
     const newSeries = this.seriesRepo.create({
       tenantId: dto.tenantId,

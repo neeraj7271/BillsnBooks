@@ -23,6 +23,7 @@ import {
   type ColumnDef,
 } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
+import { useCompany } from '@/lib/company-context';
 import { useTablePagination } from '@/hooks/use-table-pagination';
 import { RequestDocumentDialog } from './request-document-dialog';
 import { UploadClientDocDialog } from './upload-client-doc-dialog';
@@ -360,7 +361,51 @@ function ClientDocumentsPortalContent() {
   );
 }
 
+/**
+ * Business accounts keep their own documents: show the active company's vault
+ * (created on first visit). CA firms get the client requests + vault page.
+ */
+function BusinessDocumentsVault() {
+  const { activeCompanyId, activeCompany } = useCompany();
+  const [clientId, setClientId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activeCompanyId) return;
+    setClientId(null);
+    setError(null);
+    apiClient
+      .ensureCompanyVault(activeCompanyId)
+      .then((r) => setClientId(r.clientId))
+      .catch((e) => setError(e instanceof Error ? e.message : 'Could not open the document vault'));
+  }, [activeCompanyId]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-bold tracking-tight text-primary">Documents</h1>
+        <p className="text-xs text-muted mt-0.5">
+          Bills, bank statements, returns and contracts for {activeCompany?.tradeName || activeCompany?.legalName || 'this company'}
+          , organised in folders with every version kept.
+        </p>
+      </div>
+      {error && <div className="p-3 rounded-xl bg-status-danger-subtle text-xs text-status-danger-text">{error}</div>}
+      {clientId ? <DocumentVaultView clientId={clientId} /> : !error && <div className="p-8 text-center text-xs text-muted">Loading documents…</div>}
+    </div>
+  );
+}
+
 export default function ClientDocumentsPortalPage() {
+  const [mode, setMode] = useState<'FIRM' | 'BUSINESS' | null>(null);
+  useEffect(() => {
+    apiClient
+      .getWorkspaceMode()
+      .then((r: any) => setMode(r?.practiceMode === 'BUSINESS' ? 'BUSINESS' : 'FIRM'))
+      .catch(() => setMode('FIRM'));
+  }, []);
+
+  if (mode === null) return <div className="p-8 text-center text-xs text-muted">Loading documents…</div>;
+  if (mode === 'BUSINESS') return <BusinessDocumentsVault />;
   return (
     <Suspense fallback={<div className="p-8 text-center text-xs text-muted">Loading document requests...</div>}>
       <ClientDocumentsPortalContent />

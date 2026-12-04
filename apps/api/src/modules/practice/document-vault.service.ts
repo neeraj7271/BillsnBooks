@@ -17,6 +17,17 @@ import { FirmClientOrmEntity } from '../../infrastructure/persistence/entities/f
 import { AuditLogOrmEntity } from '../../infrastructure/persistence/entities/audit-log.orm-entity';
 import { UserOrmEntity } from '../../infrastructure/persistence/entities/user.orm-entity';
 import { DocumentRequestStatus, DocumentRequestType } from '@platform/shared-types';
+import { ClientHealthStatus, EngagementType, ServiceTier } from '@platform/shared-types';
+import { IsNull } from 'typeorm';
+import { EntitlementService } from '../billing/entitlement.service';
+import { CompanyOrmEntity } from '../../infrastructure/persistence/entities/company.orm-entity';
+import { TenantOrmEntity } from '../../infrastructure/persistence/entities/tenant.orm-entity';
+
+/** Deleted files can be restored for this many days, then they are purged. */
+export function vaultTrashDays(): number {
+  const n = Number(process.env.VAULT_TRASH_DAYS);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 30;
+}
 
 export const DEFAULT_VAULT_FOLDERS = [
   'GST',
@@ -67,6 +78,7 @@ export class DocumentVaultService {
   constructor(
     private readonly uow: UnitOfWorkService,
     private readonly storage: FileStorageService,
+    private readonly entitlements: EntitlementService,
   ) {}
 
   private sanitizeFileName(raw: string): string {
@@ -379,6 +391,7 @@ export class DocumentVaultService {
       if (!docReq) {
         throw new NotFoundException(`Document request '${requestId}' not found.`);
       }
+      await this.entitlements.assertCanStore(qr.manager, tenantId, file.buffer.length);
 
       const folders = await this.ensureDefaultFoldersInTx(qr.manager, tenantId, docReq.clientId);
       const targetFolderName = this.mapRequestTypeToFolderName(docReq.documentType);
@@ -481,7 +494,12 @@ export class DocumentVaultService {
     role: string,
     clientId: string,
     file: Express.Multer.File,
-    opts?: { folderId?: string; replaceFileGroupId?: string },
+    opts?: {
+      folderId?: string;
+      replaceFileGroupId?: string;
+      /** Documents the system generates (proposals, engagement letters, signatures) skip the storage quota. */
+      system?: boolean;
+    },
   ) {
     this.validateUploadFile(file);
     const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
@@ -489,6 +507,9 @@ export class DocumentVaultService {
 
     return this.uow.executeInTransaction(async (qr) => {
       const client = await this.assertClientAccess(qr.manager, tenantId, clientId, userId, role);
+      if (!opts?.system) {
+        await this.entitlements.assertCanStore(qr.manager, tenantId, file.buffer.length);
+      }
       const folders = await this.ensureDefaultFoldersInTx(qr.manager, tenantId, clientId);
 
       let folderId = opts?.folderId || null;
@@ -641,6 +662,7 @@ export class DocumentVaultService {
         relations: ['folder'],
       });
       if (!target) throw new NotFoundException('File version not found.');
+      await this.entitlements.assertCanStore(qr.manager, tenantId, Number(target.sizeBytes));
 
       const currentLatest = await qr.manager.findOne(DocumentFileOrmEntity, {
         where: { tenantId, fileGroupId: target.fileGroupId, isLatest: true, isDeleted: false },
@@ -841,5 +863,124 @@ export class DocumentVaultService {
         await manager.save(DocumentFileOrmEntity, f);
       }
     }
+  }
+
+  // ------------------------------------------------------- recently deleted
+
+  /** Deleted files that can still be restored, newest first (one row per file, all versions together). */
+  async listRecentlyDeleted(tenantId: string, clientId?: string) {
+    return this.uow.executeInTransaction(async (qr) => {
+      const rows = await qr.manager.find(DocumentFileOrmEntity, {
+        where: { tenantId, isDeleted: true, purgedAt: IsNull(), ...(clientId ? { clientId } : {}) },
+        relations: ['client', 'client.company', 'folder'],
+        order: { deletedAt: 'DESC', version: 'DESC' },
+        take: 2000,
+      });
+      const days = vaultTrashDays();
+      const groups = new Map<string, { latest: DocumentFileOrmEntity; versions: number; bytes: number }>();
+      for (const f of rows) {
+        const g = groups.get(f.fileGroupId);
+        if (!g) groups.set(f.fileGroupId, { latest: f, versions: 1, bytes: Number(f.sizeBytes) });
+        else {
+          g.versions++;
+          g.bytes += Number(f.sizeBytes);
+        }
+      }
+      return Array.from(groups.values()).map(({ latest, versions, bytes }) => ({
+        id: latest.id,
+        fileGroupId: latest.fileGroupId,
+        clientId: latest.clientId,
+        clientName: latest.client?.company?.legalName ?? null,
+        folderName: latest.folder?.name ?? null,
+        fileName: latest.fileName,
+        versions,
+        sizeBytes: bytes,
+        deletedAt: latest.deletedAt?.toISOString() ?? null,
+        purgeAfter: latest.deletedAt ? new Date(latest.deletedAt.getTime() + days * 86_400_000).toISOString() : null,
+      }));
+    });
+  }
+
+  /** Brings a deleted file (all its versions) back, if it has not been purged yet. Counts against storage again. */
+  async restoreDeletedFile(tenantId: string, userId: string, fileId: string) {
+    return this.uow.executeInTransaction(async (qr) => {
+      const file = await qr.manager.findOne(DocumentFileOrmEntity, { where: { id: fileId, tenantId, isDeleted: true } });
+      if (!file || file.purgedAt) {
+        throw new NotFoundException('This file is no longer in Recently deleted and cannot be restored.');
+      }
+      const group = await qr.manager.find(DocumentFileOrmEntity, {
+        where: { tenantId, fileGroupId: file.fileGroupId, isDeleted: true, purgedAt: IsNull() },
+        order: { version: 'ASC' },
+      });
+      const bytes = group.reduce((n, f) => n + Number(f.sizeBytes), 0);
+      await this.entitlements.assertCanStore(qr.manager, tenantId, bytes);
+
+      const latestVersion = Math.max(...group.map((f) => f.version));
+      for (const f of group) {
+        const liveKey = f.storageKey.replace(/^deleted\//, '');
+        if (liveKey !== f.storageKey) await this.storage.move(f.storageKey, liveKey);
+        f.storageKey = liveKey;
+        f.isDeleted = false;
+        f.deletedAt = null;
+        f.isLatest = f.version === latestVersion;
+        await qr.manager.save(DocumentFileOrmEntity, f);
+      }
+      await this.recordAudit(qr.manager, {
+        tenantId,
+        actorId: userId,
+        entityType: 'DOCUMENT_FILE',
+        entityId: file.id,
+        action: 'RESTORE_DELETED',
+        payloadAfter: { fileGroupId: file.fileGroupId, fileName: file.fileName, versions: group.length },
+      });
+      const latest = group.find((f) => f.version === latestVersion) as DocumentFileOrmEntity;
+      return this.mapFileDto(latest);
+    });
+  }
+
+  // ------------------------------------------------- business company vault
+
+  /**
+   * Business accounts have no practice clients, but the vault is organised per
+   * client. Each business company gets a vault record of its own on first use.
+   * CA firms add companies as clients through the Clients page instead.
+   */
+  async ensureCompanyVault(tenantId: string, userId: string, companyId: string): Promise<{ clientId: string }> {
+    return this.uow.executeInTransaction(async (qr) => {
+      const m = qr.manager;
+      const existing = await m.findOne(FirmClientOrmEntity, { where: { tenantId, companyId } });
+      if (existing) {
+        await this.ensureDefaultFoldersInTx(m, tenantId, existing.id);
+        return { clientId: existing.id };
+      }
+      const tenant = await m.findOne(TenantOrmEntity, { where: { id: tenantId } });
+      if (tenant?.practiceMode !== 'BUSINESS') {
+        throw new BadRequestException('Add this company as a client first; its vault is on the client page.');
+      }
+      const company = await m.findOne(CompanyOrmEntity, { where: { id: companyId, tenantId } });
+      if (!company) throw new NotFoundException('Company not found.');
+      const user = await m.findOne(UserOrmEntity, { where: { id: userId, tenantId } });
+
+      await m
+        .createQueryBuilder()
+        .insert()
+        .into(FirmClientOrmEntity)
+        .values({
+          tenantId,
+          companyId,
+          clientCode: `CO-${companyId.replace(/-/g, '').slice(0, 8).toUpperCase()}`,
+          primaryContactName: [user?.firstName, user?.lastName].filter(Boolean).join(' ') || company.legalName,
+          primaryContactEmail: (user?.email || '').toLowerCase(),
+          engagementType: EngagementType.RETAINER,
+          serviceTier: ServiceTier.STANDARD,
+          healthStatus: ClientHealthStatus.HEALTHY,
+          isPortalEnabled: false,
+        })
+        .orIgnore()
+        .execute();
+      const created = await m.findOneOrFail(FirmClientOrmEntity, { where: { tenantId, companyId } });
+      await this.ensureDefaultFoldersInTx(m, tenantId, created.id);
+      return { clientId: created.id };
+    });
   }
 }

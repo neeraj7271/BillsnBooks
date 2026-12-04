@@ -14,7 +14,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import { Button, Input, Card, Badge } from '@platform/ui';
-import { apiClient } from '@/lib/api-client';
+import { apiClient, markSignedIn } from '@/lib/api-client';
 
 export default function SignUpPage() {
   const [accountType, setAccountType] = useState<'CA' | 'BUSINESS' | 'ACCOUNTANT'>('CA');
@@ -56,8 +56,7 @@ export default function SignUpPage() {
         const fullName = `${res.user?.firstName || firstName} ${res.user?.lastName || lastName}`;
         localStorage.setItem('antigravity_user_name', fullName);
         localStorage.setItem('antigravity_user_email', res.user?.email || email);
-        if (res.tokens?.accessToken) localStorage.setItem('antigravity_access_token', res.tokens.accessToken);
-        if (res.tokens?.refreshToken) localStorage.setItem('antigravity_refresh_token', res.tokens.refreshToken);
+        markSignedIn();
         localStorage.removeItem('antigravity_active_company_id');
       }
 

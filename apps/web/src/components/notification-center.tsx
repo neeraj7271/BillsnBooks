@@ -69,8 +69,9 @@ function getRelativeTimeString(dateStr: string): string {
 function resolveActionUrl(item: NotificationItem): string | null {
   if (item.actionUrl) return item.actionUrl;
   if (item.entityType === 'INVOICE' && item.entityId) return `/invoices/${item.entityId}`;
+  if (item.entityType === 'SUPPORT_TICKET' && item.entityId) return `/support/${item.entityId}`;
   if (item.entityType === 'APPROVAL') return '/approvals';
-  if (item.entityType === 'BANK' || item.entityType === 'BANK_TRANSACTION') return '/banking';
+  if (item.entityType === 'BANK' || item.entityType === 'BANK_TRANSACTION') return '/imports';
   if (item.entityType === 'VOUCHER') return '/vouchers';
   if (item.entityType === 'IMPORT') return '/imports';
   return null;

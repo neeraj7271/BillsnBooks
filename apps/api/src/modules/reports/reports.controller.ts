@@ -17,7 +17,7 @@ import { ReportsService } from './reports.service';
 import { ReportExportService } from './report-export.service';
 import { ReportShareService } from './report-share.service';
 import { PdfRenderService } from './pdf-render.service';
-import { ReconciliationService } from '../banking/reconciliation.service';
+import { GstReportService } from './gst-report.service';
 import { ReportShareRequestDto } from '@platform/shared-types';
 import { fyStartOf, todayIso } from './report-helpers';
 
@@ -45,7 +45,7 @@ export class ReportsController {
     private readonly exportService: ReportExportService,
     private readonly shareService: ReportShareService,
     private readonly pdfRenderService: PdfRenderService,
-    private readonly reconciliationService: ReconciliationService,
+    private readonly gstReportService: GstReportService,
   ) {}
 
   private getContext(req: any) {
@@ -238,6 +238,50 @@ export class ReportsController {
     return await this.reportsService.getBalanceSheet(tenantId, companyId, asOfDate || todayIso());
   }
 
+  // --- Statutory GST Returns (GSTR-1 & GSTR-3B) ---
+
+  @Get('companies/:companyId/reports/gst/gstr1')
+  async getGstr1(
+    @Param('companyId') companyId: string,
+    @Query('fromDate') fromDate: string,
+    @Query('toDate') toDate: string,
+    @Request() req: any,
+  ) {
+    const { tenantId } = this.getContext(req);
+    return await this.gstReportService.getGstr1Report(tenantId, companyId, fromDate, toDate);
+  }
+
+  @Get('companies/:companyId/reports/gst/gstr1/json')
+  async downloadGstr1Json(
+    @Param('companyId') companyId: string,
+    @Query('fromDate') fromDate: string,
+    @Query('toDate') toDate: string,
+    @Request() req: any,
+    @Res() res: Response,
+  ) {
+    const { tenantId } = this.getContext(req);
+    const { filename, payload } = await this.gstReportService.exportGstr1Json(
+      tenantId,
+      companyId,
+      fromDate,
+      toDate,
+    );
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify(payload, null, 2));
+  }
+
+  @Get('companies/:companyId/reports/gst/gstr3b')
+  async getGstr3b(
+    @Param('companyId') companyId: string,
+    @Query('fromDate') fromDate: string,
+    @Query('toDate') toDate: string,
+    @Request() req: any,
+  ) {
+    const { tenantId } = this.getContext(req);
+    return await this.gstReportService.getGstr3bReport(tenantId, companyId, fromDate, toDate);
+  }
+
   // --- Export (Excel / PDF / HTML) ---
 
   @Get('companies/:companyId/reports/:reportKey/export')
@@ -367,32 +411,6 @@ export class ReportsController {
       const rows = parties.map((p: any, i: number) => [i + 1, p.partyName, p.gstin || 'Unregistered', p.invoicesCount, Number(p.current0To30), Number(p.days31To60), Number(p.days61To90), Number(p.days90Plus), Number(p.totalDue)]);
       const sum = (k: string) => parties.reduce((s: number, p: any) => s + Number(p[k] || 0), 0);
       return table('Receivables Ageing (by due date)', `As at ${to}`, 'AR_Ageing', ['#', 'Customer', 'GSTIN', 'Open Invoices', 'Current / 0-30 (₹)', '31-60 (₹)', '61-90 (₹)', '>90 (₹)', 'Outstanding (₹)'], rows, ['', 'TOTAL', '', '', sum('current0To30'), sum('days31To60'), sum('days61To90'), sum('days90Plus'), sum('totalDue')]);
-    }
-
-    if (key === 'BRS_STATEMENT') {
-      const accounts = await this.reportsService.listBankAccounts(tenantId, companyId);
-      const rows: Cell[][] = [];
-      for (const a of accounts) {
-        const b = await this.reconciliationService.calculateBRS(tenantId, a.id, to);
-        rows.push([
-          `${b.bankName} ${b.accountNumberMasked}`,
-          b.bookLedgerBalance,
-          b.unreconciledBookCredits,
-          b.unreconciledBookDebits,
-          b.unreconciledBankCredits,
-          b.unreconciledBankDebits,
-          b.expectedBankBalance,
-          b.bankStatementBalance,
-          b.netVariance,
-        ]);
-      }
-      return table(
-        'Bank Reconciliation Statement',
-        `As at ${to}`,
-        'BRS_Statement',
-        ['Bank Account', 'Balance as per Books (₹)', '+ Cheques Issued, Not Presented (₹)', '- Deposits Not Credited (₹)', '+ Bank Credits Not in Books (₹)', '- Bank Debits Not in Books (₹)', 'Expected Bank Balance (₹)', 'Balance as per Bank (₹)', 'Unexplained Difference (₹)'],
-        rows,
-      );
     }
 
     // --- Sales ---

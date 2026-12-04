@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useTheme } from './theme-provider';
 import { useCompany } from '@/lib/company-context';
-import { apiClient } from '@/lib/api-client';
+import { apiClient, isSignedIn, clearSignedIn } from '@/lib/api-client';
 import { CommandPalette } from './command-palette';
 import { NotificationCenter } from './notification-center';
 
@@ -37,6 +37,8 @@ export function TopHeader({ onOpenMobile }: TopHeaderProps) {
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showCompanyMenu, setShowCompanyMenu] = useState(false);
   const [companyQuery, setCompanyQuery] = useState('');
+  const [remoteCompanies, setRemoteCompanies] = useState<any[] | null>(null);
+  const [searchingCompanies, setSearchingCompanies] = useState(false);
   const [activeCompanyIndex, setActiveCompanyIndex] = useState(0);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [userName, setUserName] = useState('Administrator');
@@ -91,8 +93,7 @@ export function TopHeader({ onOpenMobile }: TopHeaderProps) {
 
   useEffect(() => {
     if (!activeCompanyId) return;
-    const token = typeof window !== 'undefined' ? localStorage.getItem('antigravity_access_token') : null;
-    if (!token) return;
+    if (!isSignedIn()) return;
     apiClient
       .listNotifications?.(20)
       ?.then((list: any[]) => setNotifications(list || []))
@@ -106,22 +107,51 @@ export function TopHeader({ onOpenMobile }: TopHeaderProps) {
       localStorage.removeItem('antigravity_user_id');
       localStorage.removeItem('antigravity_user_name');
       localStorage.removeItem('antigravity_user_email');
-      localStorage.removeItem('antigravity_access_token');
-      localStorage.removeItem('antigravity_refresh_token');
+      clearSignedIn();
       localStorage.removeItem('antigravity_active_company_id');
       window.location.href = '/auth/login';
     }
   };
 
-  const filteredCompanies = companies.filter((c) => {
-    if (!companyQuery.trim()) return true;
-    const q = companyQuery.toLowerCase();
-    return (
-      (c.legalName && c.legalName.toLowerCase().includes(q)) ||
-      (c.tradeName && c.tradeName.toLowerCase().includes(q)) ||
-      (c.pan && c.pan.toLowerCase().includes(q))
-    );
-  });
+  useEffect(() => {
+    const q = companyQuery.trim();
+    if (!showCompanyMenu || !q) {
+      setRemoteCompanies(null);
+      setSearchingCompanies(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingCompanies(true);
+    const t = setTimeout(async () => {
+      try {
+        const res = await apiClient.listCompanies({ search: q, limit: 30 });
+        if (!cancelled) {
+          setRemoteCompanies(Array.isArray(res) ? res : res?.items || []);
+        }
+      } catch {
+        if (!cancelled) setRemoteCompanies(null);
+      } finally {
+        if (!cancelled) setSearchingCompanies(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [companyQuery, showCompanyMenu]);
+
+  const filteredCompanies =
+    companyQuery.trim() && remoteCompanies !== null
+      ? remoteCompanies
+      : companies.filter((c) => {
+          if (!companyQuery.trim()) return true;
+          const q = companyQuery.toLowerCase();
+          return (
+            (c.legalName && c.legalName.toLowerCase().includes(q)) ||
+            (c.tradeName && c.tradeName.toLowerCase().includes(q)) ||
+            (c.pan && c.pan.toLowerCase().includes(q))
+          );
+        });
 
   const initials = (() => {
     const parts = userName.trim().split(/\s+/);
@@ -237,7 +267,9 @@ export function TopHeader({ onOpenMobile }: TopHeaderProps) {
                   />
                 </div>
                 <div className="max-h-64 overflow-y-auto space-y-0.5 mt-1">
-                  {filteredCompanies.length === 0 ? (
+                  {searchingCompanies ? (
+                    <div className="px-3 py-2 text-xs text-muted text-center">Searching…</div>
+                  ) : filteredCompanies.length === 0 ? (
                     <div className="px-3 py-2 text-xs text-muted text-center">No companies found</div>
                   ) : (
                     filteredCompanies.map((c, idx) => {

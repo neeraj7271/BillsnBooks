@@ -11,8 +11,10 @@ import {
   Copy,
   Edit,
   Ban,
-  RotateCcw,
   Sliders,
+  FileMinus,
+  ArrowRightCircle,
+  Send,
 } from 'lucide-react';
 import { Button, Badge } from '@platform/ui';
 import { INVOICE_TEMPLATES, type InvoiceTemplateId } from './templates/types';
@@ -25,6 +27,9 @@ interface InvoiceHeaderBarProps {
   onPrint: () => void;
   onTriggerCancel: () => void;
   onOpenCustomizer?: () => void;
+  onRaiseNote?: (noteType: 'CREDIT_NOTE' | 'DEBIT_NOTE') => void;
+  onConvert?: () => void;
+  onShare?: () => void;
 }
 
 export function InvoiceHeaderBar({
@@ -35,10 +40,15 @@ export function InvoiceHeaderBar({
   onPrint,
   onTriggerCancel,
   onOpenCustomizer,
+  onRaiseNote,
+  onConvert,
+  onShare,
 }: InvoiceHeaderBarProps) {
   const isCancelled = invoice.status === 'CANCELLED';
   const isIssued = invoice.status === 'ISSUED';
   const isDraft = invoice.status === 'DRAFT';
+  const docType = invoice.documentType || 'TAX_INVOICE';
+  const isConvertible = ['PROFORMA_INVOICE', 'DELIVERY_CHALLAN', 'PURCHASE_ORDER'].includes(docType);
 
   const statusVariant = isIssued
     ? 'success'
@@ -59,13 +69,34 @@ export function InvoiceHeaderBar({
     }
   };
 
+  const isPurchase = ['PURCHASE_INVOICE', 'PURCHASE_ORDER', 'DEBIT_NOTE'].includes(docType);
+  const backUrl = isPurchase ? '/purchases' : '/invoices';
+  const backLabel = isPurchase ? 'Back to purchases' : 'Back to invoices';
+  const docLabel =
+    docType === 'PURCHASE_INVOICE'
+      ? 'Purchase Bill'
+      : docType === 'PURCHASE_ORDER'
+      ? 'Purchase Order'
+      : docType === 'CREDIT_NOTE'
+      ? 'Credit Note'
+      : docType === 'DEBIT_NOTE'
+      ? 'Debit Note'
+      : docType === 'PROFORMA_INVOICE'
+      ? 'Proforma Invoice'
+      : docType === 'DELIVERY_CHALLAN'
+      ? 'Delivery Challan'
+      : 'Tax Invoice';
+  const partyPreposition = isPurchase ? 'from' : 'for';
+
   return (
     <div className="print:hidden space-y-4">
       {/* Top Main Navigation and Status Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        {/* Left: Back button & Document Identity */}
-        <div className="flex items-center gap-3 min-w-0">
-          <BackButton variant="link" fallbackUrl="/invoices" label="Back to invoices" className="shrink-0" />
+      <div className="space-y-2">
+        <div>
+          <BackButton variant="link" fallbackUrl={backUrl} label={backLabel} />
+        </div>
+        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+          {/* Left: Document Identity */}
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
               <h1 className="text-xl font-black text-primary font-mono tracking-tight whitespace-nowrap">
@@ -75,14 +106,14 @@ export function InvoiceHeaderBar({
                 {formatStatus(invoice.status)}
               </Badge>
             </div>
-            <p className="text-xs text-secondary truncate">
-              Tax Invoice for <span className="font-medium text-primary">{invoice.partyNameSnapshot || invoice.party?.name || 'Customer'}</span>
+            <p className="text-xs text-secondary mt-0.5">
+              {docLabel} {partyPreposition}{' '}
+              <span className="font-medium text-primary">{invoice.partyNameSnapshot || invoice.party?.name || 'Customer'}</span>
             </p>
           </div>
-        </div>
 
-        {/* Right: Clean Document Action Buttons */}
-        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          {/* Right: Clean Document Action Buttons */}
+          <div className="flex items-center gap-2 flex-wrap">
           {/* Edit for Draft */}
           {isDraft && (
             <Button
@@ -126,6 +157,19 @@ export function InvoiceHeaderBar({
             </Button>
           )}
 
+          {onShare && !isDraft && !isCancelled && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onShare}
+              leftIcon={<Send className="h-3.5 w-3.5 text-brand-text" />}
+              title="Send on WhatsApp or copy a private link"
+              className="whitespace-nowrap"
+            >
+              Send
+            </Button>
+          )}
+
           <Button
             variant="outline"
             size="sm"
@@ -146,20 +190,35 @@ export function InvoiceHeaderBar({
             Download PDF
           </Button>
 
-          {/* Cancel & Credit Note Actions for Issued Invoices */}
+          {/* Convert Non-Posting Doc (Proforma/Challan/PO) */}
+          {isConvertible && !isCancelled && onConvert && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={actionLoading}
+              onClick={onConvert}
+              leftIcon={<ArrowRightCircle className="h-3.5 w-3.5 text-brand-text" />}
+              className="whitespace-nowrap"
+            >
+              {docType === 'PURCHASE_ORDER' ? 'Convert to Purchase Bill' : 'Convert to Tax Invoice'}
+            </Button>
+          )}
+
+          {/* Cancel & Credit/Debit Note Actions for Issued Invoices/Bills */}
           {isIssued && (
             <>
-              <Button
-                variant="outline"
-                size="sm"
-                asChild
-                leftIcon={<RotateCcw className="h-3.5 w-3.5 text-status-warning-text" />}
-                title="Issue Rule 53 Statutory Credit Note against this invoice"
-              >
-                <Link href={`/invoices/new?cloneFrom=${invoice.id}&docType=CREDIT_NOTE`}>
-                  Credit Note
-                </Link>
-              </Button>
+              {onRaiseNote && invoice.voucherId && (docType === 'TAX_INVOICE' || docType === 'PURCHASE_INVOICE') && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={actionLoading}
+                  onClick={() => onRaiseNote(docType === 'PURCHASE_INVOICE' ? 'DEBIT_NOTE' : 'CREDIT_NOTE')}
+                  leftIcon={<FileMinus className="h-3.5 w-3.5 text-brand-text" />}
+                  className="whitespace-nowrap"
+                >
+                  {docType === 'PURCHASE_INVOICE' ? 'Raise Debit Note' : 'Raise Credit Note'}
+                </Button>
+              )}
               <Button
                 variant="outline"
                 size="sm"
@@ -168,10 +227,11 @@ export function InvoiceHeaderBar({
                 leftIcon={<Ban className="h-3.5 w-3.5 text-status-danger-text" />}
                 className="text-status-danger-text border-status-danger hover:bg-status-danger-subtle"
               >
-                Cancel Invoice
+                Cancel
               </Button>
             </>
           )}
+          </div>
         </div>
       </div>
 

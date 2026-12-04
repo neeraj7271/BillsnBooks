@@ -48,5 +48,9 @@ export class OutboxOrmEntity {
 
   @Column({ name: 'published_at', type: 'timestamp', nullable: true })
   publishedAt?: Date | null;
+
+  /** When a relay worker claimed the event; used to reclaim stuck events. */
+  @Column({ name: 'claimed_at', type: 'timestamptz', nullable: true })
+  claimedAt?: Date | null;
 }
 

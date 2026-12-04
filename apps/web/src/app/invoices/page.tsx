@@ -16,6 +16,7 @@ import {
   Ban,
   Pencil,
   ArrowRightCircle,
+  FileMinus,
 } from 'lucide-react';
 import {
   Button,
@@ -32,6 +33,7 @@ import {
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { useTablePagination } from '@/hooks/use-table-pagination';
+import { RaiseNoteDialog } from './raise-note-dialog';
 
 interface Invoice {
   id: string;
@@ -61,6 +63,7 @@ export default function InvoicesPage() {
   const [convertingId, setConvertingId] = useState<string | null>(null);
   const [cancellingInvoice, setCancellingInvoice] = useState<Invoice | null>(null);
   const [cancelOpen, setCancelOpen] = useState<boolean>(false);
+  const [noteDialogOpen, setNoteDialogOpen] = useState<boolean>(false);
   const [searchTerm, setSearchTerm] = useState<string>('');
 
   const { page, pageSize, setPage, setPageSize } = useTablePagination({
@@ -149,11 +152,15 @@ export default function InvoicesPage() {
           <div className="mt-0.5">
             <Badge
               variant={
-                inv.documentType === 'PROFORMA_INVOICE'
+                inv.documentType === 'PROFORMA_INVOICE' || inv.documentType === 'PURCHASE_ORDER'
                   ? 'warning'
                   : inv.documentType === 'DELIVERY_CHALLAN'
                     ? 'neutral'
-                    : 'brand'
+                    : inv.documentType === 'CREDIT_NOTE' || inv.documentType === 'DEBIT_NOTE'
+                      ? 'danger'
+                      : inv.documentType === 'PURCHASE_INVOICE'
+                        ? 'info'
+                        : 'brand'
               }
               size="xs"
             >
@@ -161,7 +168,15 @@ export default function InvoicesPage() {
                 ? 'Proforma'
                 : inv.documentType === 'DELIVERY_CHALLAN'
                   ? 'Challan'
-                  : 'Tax Invoice'}
+                  : inv.documentType === 'PURCHASE_INVOICE'
+                    ? 'Purchase Bill'
+                    : inv.documentType === 'PURCHASE_ORDER'
+                      ? 'Purchase Order'
+                      : inv.documentType === 'CREDIT_NOTE'
+                        ? 'Credit Note'
+                        : inv.documentType === 'DEBIT_NOTE'
+                          ? 'Debit Note'
+                          : 'Tax Invoice'}
             </Badge>
           </div>
         </div>
@@ -225,15 +240,23 @@ export default function InvoicesPage() {
       width: '150px',
       cell: (inv) => (
         <div className="flex items-center justify-end gap-1.5">
-          {inv.documentType && inv.documentType !== 'TAX_INVOICE' && (
+          {['PROFORMA_INVOICE', 'DELIVERY_CHALLAN', 'PURCHASE_ORDER'].includes(inv.documentType || '') && (
             <Button
               variant="ghost"
               size="icon"
               onClick={() => handleConvertToTaxInvoice(inv.id)}
               loading={convertingId === inv.id}
               className="h-8 w-8 text-brand-text hover:bg-brand-subtle rounded-lg transition"
-              title="Convert to Tax Invoice"
-              aria-label="Convert to Tax Invoice"
+              title={
+                inv.documentType === 'PURCHASE_ORDER'
+                  ? 'Convert to Purchase Bill'
+                  : 'Convert to Tax Invoice'
+              }
+              aria-label={
+                inv.documentType === 'PURCHASE_ORDER'
+                  ? 'Convert to Purchase Bill'
+                  : 'Convert to Tax Invoice'
+              }
             >
               <ArrowRightCircle className="h-4 w-4" />
             </Button>
@@ -325,9 +348,17 @@ export default function InvoicesPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <Button variant="outline" size="sm" onClick={loadInvoices} loading={loading} leftIcon={<RefreshCw className="h-3.5 w-3.5" />}>
             Refresh
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setNoteDialogOpen(true)}
+            leftIcon={<FileMinus className="h-3.5 w-3.5" />}
+          >
+            Raise Credit / Debit Note
           </Button>
           <Button variant="primary" size="sm" asChild leftIcon={<Plus className="h-3.5 w-3.5" />}>
             <Link href="/invoices/new">
@@ -399,6 +430,10 @@ export default function InvoicesPage() {
               { id: 'TAX_INVOICE', label: 'Tax Invoices' },
               { id: 'PROFORMA_INVOICE', label: 'Proforma' },
               { id: 'DELIVERY_CHALLAN', label: 'Challans' },
+              { id: 'CREDIT_NOTE', label: 'Credit Notes' },
+              { id: 'DEBIT_NOTE', label: 'Debit Notes' },
+              { id: 'PURCHASE_INVOICE', label: 'Purchase Bills' },
+              { id: 'PURCHASE_ORDER', label: 'Purchase Orders' },
             ].map((dt) => (
               <button
                 key={dt.id}
@@ -508,6 +543,12 @@ export default function InvoicesPage() {
         tone="danger"
         promptPlaceholder="e.g. Order cancelled prior to dispatch / Rate calculation error"
         onConfirm={handleConfirmCancel}
+      />
+
+      <RaiseNoteDialog
+        open={noteDialogOpen}
+        onOpenChange={setNoteDialogOpen}
+        onSuccess={() => loadInvoices()}
       />
     </div>
   );

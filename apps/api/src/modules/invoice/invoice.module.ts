@@ -9,6 +9,8 @@ import { LedgerOrmEntity } from '../../infrastructure/persistence/entities/ledge
 import { NotificationOrmEntity } from '../../infrastructure/persistence/entities/notification.orm-entity';
 import { InvoiceService } from './invoice.service';
 import { InvoiceController } from './invoice.controller';
+import { NoteService } from './note.service';
+import { NoteController } from './note.controller';
 import { VoucherModule } from '../voucher/voucher.module';
 import { NumberingModule } from '../numbering/numbering.module';
 
@@ -26,9 +28,9 @@ import { NumberingModule } from '../numbering/numbering.module';
     VoucherModule,
     NumberingModule,
   ],
-  controllers: [InvoiceController],
-  providers: [InvoiceService],
-  exports: [InvoiceService],
+  controllers: [InvoiceController, NoteController],
+  providers: [InvoiceService, NoteService],
+  exports: [InvoiceService, NoteService],
 })
 export class InvoiceModule {}
 

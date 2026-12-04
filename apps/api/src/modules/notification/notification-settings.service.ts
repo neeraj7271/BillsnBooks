@@ -3,6 +3,9 @@ import { UnitOfWorkService } from '../../infrastructure/persistence/unit-of-work
 import { NotificationSettingOrmEntity } from '../../infrastructure/persistence/entities/notification-setting.orm-entity';
 import { NotificationOrmEntity } from '../../infrastructure/persistence/entities/notification.orm-entity';
 import { NotificationDispatchLogOrmEntity } from '../../infrastructure/persistence/entities/notification-dispatch-log.orm-entity';
+import { UserOrmEntity } from '../../infrastructure/persistence/entities/user.orm-entity';
+import { queueMessageDelivery } from '../../infrastructure/outbox/message-outbox';
+import { UNAVAILABLE_CHANNEL_REASON } from './message-delivery.service';
 import {
   NotificationSettingDto,
   NotificationSettingsSummaryDto,
@@ -223,17 +226,20 @@ export class NotificationSettingsService {
   }
 
   /**
-   * Send a test notification across specified channel
+   * Sends a test notification on one channel. IN_APP is stored immediately;
+   * EMAIL is queued to the requesting user's own address and sent by the
+   * delivery worker; channels without a provider are recorded as SKIPPED.
    */
   async sendTestNotification(
     tenantId: string,
     companyId: string,
     userId: string,
     channel: string = 'IN_APP',
-  ): Promise<{ success: boolean; message: string; notificationId: string }> {
+  ): Promise<{ success: boolean; status: string; message: string; notificationId: string }> {
+    const ch = String(channel || 'IN_APP').toUpperCase();
     return this.uow.executeInTransaction(async (qr) => {
-      const title = `Antigravity Alert: Test ${channel} Notification`;
-      const message = `This is a verified test alert sent at ${new Date().toLocaleTimeString()} IST. Your notification settings and delivery pipeline are working properly.`;
+      const title = `BillsnBooks test ${ch} notification`;
+      const message = `Test alert created at ${new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.`;
 
       const notification = qr.manager.create(NotificationOrmEntity, {
         tenantId,
@@ -246,25 +252,57 @@ export class NotificationSettingsService {
       });
       const saved = await qr.manager.save(NotificationOrmEntity, notification);
 
-      const log = qr.manager.create(NotificationDispatchLogOrmEntity, {
-        tenantId,
-        companyId,
-        eventType: NotificationType.TEST_NOTIFICATION,
-        entityType: 'TEST',
-        entityId: saved.id,
-        recipientType: 'USER',
-        recipientAddress: userId,
-        channel,
-        offsetDayTriggered: 0,
-        status: 'SENT',
-      });
-      await qr.manager.save(NotificationDispatchLogOrmEntity, log);
+      let status = 'SENT';
+      let recipientAddress = userId;
+      let errorMessage: string | null = null;
+      let resultMessage = 'Test alert added to your in-app notifications.';
 
-      return {
-        success: true,
-        message: `Test alert dispatched successfully via ${channel}.`,
-        notificationId: saved.id,
-      };
+      if (ch === 'EMAIL') {
+        const user = await qr.manager.findOne(UserOrmEntity, { where: { id: userId, tenantId } });
+        if (user?.email) {
+          status = 'QUEUED';
+          recipientAddress = user.email;
+          resultMessage = `Test email queued to ${user.email}. Check the delivery log for the result.`;
+        } else {
+          status = 'SKIPPED';
+          errorMessage = 'Your user account has no email address.';
+          resultMessage = errorMessage;
+        }
+      } else if (ch === 'WHATSAPP') {
+        // WhatsApp only carries Meta-approved customer templates (invoice, payment
+        // reminder), so there is no free-form test message to send here.
+        status = 'SKIPPED';
+        errorMessage =
+          'WhatsApp is not tested from here. Open an issued invoice and use "Send on WhatsApp" with your own mobile number to try it.';
+        resultMessage = errorMessage;
+      } else if (UNAVAILABLE_CHANNEL_REASON[ch]) {
+        status = 'SKIPPED';
+        errorMessage = UNAVAILABLE_CHANNEL_REASON[ch];
+        resultMessage = errorMessage;
+      }
+
+      const log = await qr.manager.save(
+        NotificationDispatchLogOrmEntity,
+        qr.manager.create(NotificationDispatchLogOrmEntity, {
+          tenantId,
+          companyId,
+          eventType: NotificationType.TEST_NOTIFICATION,
+          entityType: 'TEST',
+          entityId: saved.id,
+          recipientType: 'USER',
+          recipientAddress,
+          channel: ch,
+          offsetDayTriggered: 0,
+          status,
+          errorMessage,
+          sentAt: status === 'SENT' ? new Date() : null,
+        }),
+      );
+      if (status === 'QUEUED') {
+        await queueMessageDelivery(qr.manager, tenantId, 'DISPATCH_LOG', log.id);
+      }
+
+      return { success: status !== 'SKIPPED', status, message: resultMessage, notificationId: saved.id };
     });
   }
 }

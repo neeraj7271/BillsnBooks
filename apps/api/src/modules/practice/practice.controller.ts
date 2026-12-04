@@ -50,9 +50,20 @@ export class PracticeController {
 
   // Clients
   @Get('clients')
-  async listClients(@Request() req: any) {
+  async listClients(
+    @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('paginated') paginated?: string,
+    @Request() req?: any,
+  ) {
     const { tenantId } = this.getContext(req);
-    return await this.practiceService.listClients(tenantId);
+    return await this.practiceService.listClients(tenantId, {
+      search: search?.trim() || undefined,
+      page: page ? parseInt(page, 10) : undefined,
+      limit: limit ? parseInt(limit, 10) : undefined,
+      paginated: paginated === 'true',
+    });
   }
 
   @Post('clients')
@@ -270,6 +281,26 @@ export class PracticeController {
   async deleteVaultFile(@Param('fileId') fileId: string, @Request() req: any) {
     const { tenantId, userId } = this.getContext(req);
     return await this.vaultService.softDeleteFile(tenantId, userId, fileId);
+  }
+
+  /** Deleted files that can still be restored (kept VAULT_TRASH_DAYS days, default 30). */
+  @Get('vault/recently-deleted')
+  async listRecentlyDeleted(@Query('clientId') clientId: string, @Request() req: any) {
+    const { tenantId } = this.getContext(req);
+    return await this.vaultService.listRecentlyDeleted(tenantId, clientId || undefined);
+  }
+
+  @Post('documents/files/:fileId/restore-deleted')
+  async restoreDeletedFile(@Param('fileId') fileId: string, @Request() req: any) {
+    const { tenantId, userId } = this.getContext(req);
+    return await this.vaultService.restoreDeletedFile(tenantId, userId, fileId);
+  }
+
+  /** Business accounts: the vault of one of their own companies (created on first use). */
+  @Post('vault/companies/:companyId')
+  async ensureCompanyVault(@Param('companyId') companyId: string, @Request() req: any) {
+    const { tenantId, userId } = this.getContext(req);
+    return await this.vaultService.ensureCompanyVault(tenantId, userId, companyId);
   }
 
   @Post('documents/:id/review')

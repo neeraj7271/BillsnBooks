@@ -1,8 +1,10 @@
 import React from 'react';
+import { brandingAssetUrl } from './types';
 import { DateText, MoneyText, QrCode } from '@platform/ui';
 import { INDIAN_GST_STATES } from '@platform/shared-types';
 import { CheckCircle2 } from 'lucide-react';
 import type { InvoiceTemplateProps } from './types';
+import { getDocumentTemplateLabels } from './doc-labels';
 import '@/app/invoices/print.css';
 
 export function MinimalCompactTemplate({ invoice, company, settings }: InvoiceTemplateProps) {
@@ -33,15 +35,16 @@ export function MinimalCompactTemplate({ invoice, company, settings }: InvoiceTe
     : 'Registered Office Address';
 
   // Branding, Signature, QR, and Terms
-  const logoUrl = settings?.['branding.logo_url'] || company?.logoUrl || null;
-  const signatureUrl = settings?.['branding.signature_url'] || null;
+  const logoUrl = brandingAssetUrl(settings?.['branding.logo_url'] || company?.logoUrl);
+  const signatureUrl = brandingAssetUrl(settings?.['branding.signature_url']);
   const signatureType = settings?.['branding.signature_type'] || (signatureUrl ? 'IMAGE' : 'IMAGE');
   const dscSignerName = settings?.['branding.dsc_signer_name'] || 'Authorised Signatory';
   const dscDesignation = settings?.['branding.dsc_designation'] || 'Authorised Signatory';
   const dscCertDetails = settings?.['branding.dsc_cert_details'] || 'Class-3 Digital Signature Certificate';
   const showSignature = settings?.['document.show_signature'] !== false;
   const showQrCode = settings?.['document.show_qr_code'] !== false;
-  const upiId = settings?.['document.upi_id'] || 'acme@hdfcbank';
+  // Only the business's own UPI ID: never a placeholder, or customers could pay the wrong account.
+  const upiId: string = String(settings?.['document.upi_id'] || '').trim();
   const termsAndConditions =
     settings?.['document.terms_and_conditions'] ||
     invoice.notes ||
@@ -58,12 +61,15 @@ export function MinimalCompactTemplate({ invoice, company, settings }: InvoiceTe
             <img
               src={logoUrl}
               alt={companyName}
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = 'none';
+              }}
               className="h-16 w-16 max-h-[64px] max-w-[64px] object-contain shrink-0 self-center"
             />
           )}
           <div>
             <span className="text-[10px] font-black uppercase tracking-wider text-secondary print:text-black">
-              {isCompanyGstRegistered ? 'TAX INVOICE' : 'INVOICE'}
+              {getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered).badge}
             </span>
             <h1 className="text-base font-black text-primary print:text-black">{companyName}</h1>
             <p className="text-[10px] text-secondary print:text-black">{companyAddr}</p>
@@ -89,17 +95,20 @@ export function MinimalCompactTemplate({ invoice, company, settings }: InvoiceTe
       {/* Bill To & Dispatch Row */}
       <div className="grid grid-cols-2 gap-4 py-3 border-b border-strong text-[10px]">
         <div>
-          <span className="font-bold text-secondary print:text-black uppercase block">Billed To:</span>
+          <span className="font-bold text-secondary print:text-black uppercase block">
+            {getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered).partyLabel}
+          </span>
           <div className="font-bold text-xs text-primary print:text-black">{partyName}</div>
           <div className="text-secondary print:text-black">{billingAddr}, {billingCity} ({billingState})</div>
           <div className="font-mono text-secondary print:text-black mt-0.5">GSTIN: {partyGstin}</div>
         </div>
 
-        <div className="text-right">
-          <span className="font-bold text-secondary print:text-black uppercase block">Bank Remittance:</span>
-          <div className="font-bold text-primary print:text-black">HDFC Bank • A/c 50200012345678</div>
-          <div className="font-mono text-secondary print:text-black">IFSC: HDFC0000060</div>
-        </div>
+        {upiId && (
+          <div className="text-right">
+            <span className="font-bold text-secondary print:text-black uppercase block">Pay by UPI:</span>
+            <div className="font-mono font-bold text-primary print:text-black">{upiId}</div>
+          </div>
+        )}
       </div>
 
       {/* Line Items Table */}
@@ -129,19 +138,19 @@ export function MinimalCompactTemplate({ invoice, company, settings }: InvoiceTe
                   <td className="py-1.5 px-1.5 text-right font-mono font-bold text-primary print:text-black whitespace-nowrap">
                     {parseFloat(it.quantity).toFixed(0)} {it.uom}
                   </td>
-                  <td className="py-1.5 px-2 text-right text-primary print:text-black font-mono">
+                  <td className="py-1.5 px-2 text-right text-primary print:text-black font-mono whitespace-nowrap">
                     <MoneyText amount={it.unitPrice} />
                   </td>
-                  <td className="py-1.5 px-1.5 text-right font-mono text-secondary print:text-black">
+                  <td className="py-1.5 px-1.5 text-right font-mono text-secondary print:text-black whitespace-nowrap">
                     {disc > 0 ? `${disc.toFixed(0)}%` : '—'}
                   </td>
-                  <td className="py-1.5 px-2 text-right font-semibold text-primary print:text-black font-mono">
+                  <td className="py-1.5 px-2 text-right font-semibold text-primary print:text-black font-mono whitespace-nowrap">
                     <MoneyText amount={it.taxableAmount} />
                   </td>
-                  <td className="py-1.5 px-1.5 text-right font-mono text-secondary print:text-black">
+                  <td className="py-1.5 px-1.5 text-right font-mono text-secondary print:text-black whitespace-nowrap">
                     {parseFloat(it.gstRatePercent)}%
                   </td>
-                  <td className="py-1.5 px-2 text-right font-bold text-primary print:text-black font-mono">
+                  <td className="py-1.5 px-2 text-right font-bold text-primary print:text-black font-mono whitespace-nowrap">
                     <MoneyText amount={it.totalAmount} />
                   </td>
                 </tr>
@@ -155,7 +164,7 @@ export function MinimalCompactTemplate({ invoice, company, settings }: InvoiceTe
       <div className="pt-3 flex justify-between items-start text-[10px] page-break-avoid">
         <div className="max-w-xs text-secondary print:text-black space-y-2">
           <div className="flex items-start gap-2.5">
-            {showQrCode && (
+            {showQrCode && upiId && (
               <div className="shrink-0 text-center">
                 <QrCode value={upiUri} size={60} className="border border-default p-0.5 bg-white rounded" />
                 <span className="text-[7.5px] font-bold text-secondary uppercase block mt-0.5">UPI Pay</span>

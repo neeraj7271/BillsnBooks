@@ -5,6 +5,7 @@ import {
   HttpException,
   HttpStatus,
 } from '@nestjs/common';
+import { ASSIGNABLE_ROLES } from '../../common/auth/assignable-roles';
 import { JwtService } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import * as argon2 from 'argon2';
@@ -16,6 +17,7 @@ import {
   getRequiredJwtSecret,
   getRequiredJwtRefreshSecret,
 } from '../../common/config/secrets';
+import { EntitlementService } from '../billing/entitlement.service';
 
 export interface AuthTokens {
   accessToken: string;
@@ -69,6 +71,7 @@ export class AuthService {
   constructor(
     private readonly dataSource: DataSource,
     private readonly jwtService: JwtService,
+    private readonly entitlements: EntitlementService,
   ) {}
 
   async register(dto: RegisterDto): Promise<{ user: Partial<UserOrmEntity>; tokens: AuthTokens }> {
@@ -137,6 +140,9 @@ export class AuthService {
       user.role = dto.accountType === 'ACCOUNTANT' ? UserRole.STAFF_ACCOUNTANT : UserRole.FIRM_PARTNER;
       user.isActive = true;
       await queryRunner.manager.save(user);
+
+      // Every new account starts on a free trial.
+      await this.entitlements.createTrial(queryRunner.manager, tenant.id, tenant.practiceMode);
 
       // 4. Generate Tokens
       const tokens = await this.generateTokens(user);
@@ -322,7 +328,8 @@ export class AuthService {
           firstName: dto.firstName?.trim() || inv.name || 'Team',
           lastName: dto.lastName?.trim() || 'Member',
           passwordHash,
-          role: (inv.invitedRole || 'STAFF_ACCOUNTANT') as any,
+          // Invitations made before role checks existed could hold any value.
+          role: (ASSIGNABLE_ROLES.includes(String(inv.invitedRole)) ? inv.invitedRole : 'STAFF_ACCOUNTANT') as any,
           permissionRoleId: inv.permissionRoleId || null,
           userKind: 'FIRM_COLLEAGUE',
           isActive: true,

@@ -9,6 +9,7 @@ import {
 import { UnitOfWorkService } from '../../infrastructure/persistence/unit-of-work/unit-of-work.service';
 import { VoucherService } from '../voucher/voucher.service';
 import { NumberingService } from '../numbering/numbering.service';
+import { NoteService } from './note.service';
 import { InvoiceOrmEntity } from '../../infrastructure/persistence/entities/invoice.orm-entity';
 import { InvoiceItemOrmEntity } from '../../infrastructure/persistence/entities/invoice-item.orm-entity';
 import { PartyOrmEntity } from '../../infrastructure/persistence/entities/party.orm-entity';
@@ -40,12 +41,53 @@ import { Decimal } from 'decimal.js';
 
 Decimal.set({ precision: 28, rounding: Decimal.ROUND_HALF_UP });
 
+const NOTE_TYPES: string[] = [DocumentType.CREDIT_NOTE, DocumentType.DEBIT_NOTE];
+const isNote = (documentType?: string | null) => !!documentType && NOTE_TYPES.includes(documentType);
+const isPurchaseDoc = (documentType?: string | null) =>
+  documentType === DocumentType.PURCHASE_INVOICE || documentType === DocumentType.PURCHASE_ORDER;
+const isPostingDoc = (documentType?: string | null) =>
+  !documentType ||
+  documentType === DocumentType.TAX_INVOICE ||
+  documentType === DocumentType.PURCHASE_INVOICE;
+
+function docPrefix(documentType: DocumentType | string): string {
+  switch (documentType) {
+    case DocumentType.PROFORMA_INVOICE:
+      return 'PI';
+    case DocumentType.DELIVERY_CHALLAN:
+      return 'DC';
+    case DocumentType.PURCHASE_INVOICE:
+      return 'PB';
+    case DocumentType.PURCHASE_ORDER:
+      return 'PO';
+    default:
+      return 'INV';
+  }
+}
+
+/**
+ * Document types the invoice form may create. Credit / debit notes are created
+ * through NoteService against the original invoice or bill, so their posting,
+ * numbering and limits are enforced; never through the invoice form.
+ */
+function assertSupportedDocumentType(documentType?: string) {
+  if (isNote(documentType)) {
+    throw new BadRequestException('Credit and debit notes are raised against the original invoice or bill, not from the invoice form.');
+  }
+  if (documentType && !(Object.values(DocumentType) as string[]).includes(documentType)) {
+    throw new BadRequestException(
+      `Document type '${documentType}' is not supported. Use Tax Invoice, Proforma Invoice, Delivery Challan, Purchase Invoice or Purchase Order.`,
+    );
+  }
+}
+
 @Injectable()
 export class InvoiceService {
   constructor(
     private readonly uow: UnitOfWorkService,
     private readonly voucherService: VoucherService,
     @Optional() private readonly numberingService?: NumberingService,
+    @Optional() private readonly noteService?: NoteService,
   ) {}
 
   async listInvoices(
@@ -173,12 +215,7 @@ export class InvoiceService {
       }
     }
 
-    const prefix =
-      documentType === DocumentType.PROFORMA_INVOICE
-        ? 'PI'
-        : documentType === DocumentType.DELIVERY_CHALLAN
-          ? 'DC'
-          : 'INV';
+    const prefix = docPrefix(documentType);
 
     const invoiceCount = await this.uow.executeInTransaction(async (qr) =>
       qr.manager.count(InvoiceOrmEntity, {
@@ -203,6 +240,7 @@ export class InvoiceService {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException('An invoice must contain at least one line item.');
     }
+    assertSupportedDocumentType(dto.documentType);
 
     const maxInvoiceNumberAttempts = 25;
     const autoNumber = !(dto.customInvoiceNumber || dto.invoiceNumber)?.trim();
@@ -214,7 +252,16 @@ export class InvoiceService {
         where: { id: dto.partyId, tenantId, companyId },
       });
       if (!party) {
-        throw new NotFoundException(`Customer party with ID '${dto.partyId}' not found.`);
+        throw new NotFoundException(`Party with ID '${dto.partyId}' not found.`);
+      }
+
+      const documentType = dto.documentType || DocumentType.TAX_INVOICE;
+      const purchaseSide = isPurchaseDoc(documentType);
+      if (purchaseSide && party.partyType === PartyType.CUSTOMER) {
+        throw new BadRequestException('Selected party is a Customer. Purchase bills and purchase orders require a Vendor party.');
+      }
+      if (!purchaseSide && party.partyType === PartyType.VENDOR) {
+        throw new BadRequestException('Selected party is a Vendor. Sales invoices require a Customer party.');
       }
 
       // 2. Verify branch
@@ -226,17 +273,24 @@ export class InvoiceService {
       }
 
       // 3. Resolve Place of Supply (POS)
-      const supplierStateCode = branch.stateCode || '27';
-      const posStateCode = dto.placeOfSupplyStateCode || party.billingStateCode || supplierStateCode;
-      
+      const branchStateCode = branch.stateCode || '27';
+      const supplierStateCode = purchaseSide
+        ? (party.billingStateCode || branchStateCode)
+        : branchStateCode;
+      const posStateCode = purchaseSide
+        ? (dto.placeOfSupplyStateCode || branchStateCode)
+        : (dto.placeOfSupplyStateCode || party.billingStateCode || branchStateCode);
+      const recipientStateCode = purchaseSide
+        ? branchStateCode
+        : (party.billingStateCode || posStateCode);
+
       const posResult = resolvePlaceOfSupply({
         supplierStateCode,
-        recipientStateCode: party.billingStateCode || posStateCode,
+        recipientStateCode,
         placeOfSupplyStateCode: posStateCode,
       });
 
       // 4. Determine Document Type and Tax Classification
-      const documentType = dto.documentType || DocumentType.TAX_INVOICE;
       const isRcm = dto.isRcm || false;
       const taxClassification = dto.taxClassification || TaxClassification.TAXABLE;
       const isZeroRatedOrExempt = [
@@ -339,12 +393,7 @@ export class InvoiceService {
         await qr.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
           `invoice_num:${companyId}:${documentType}`,
         ]);
-        const prefix =
-          documentType === DocumentType.PROFORMA_INVOICE
-            ? 'PI'
-            : documentType === DocumentType.DELIVERY_CHALLAN
-              ? 'DC'
-              : 'INV';
+        const prefix = docPrefix(documentType);
         const maxRow = await qr.query(
           `SELECT COALESCE(MAX(CAST(substring(invoice_number from '^' || $2 || '-([0-9]+)$') AS INTEGER)), 0) AS max_seq
            FROM invoices
@@ -474,13 +523,19 @@ export class InvoiceService {
         return this.toDto(savedInvoice);
       }
 
-      // 10. For Proforma or Delivery Challan, do NOT post to General Ledger
-      if (documentType !== DocumentType.TAX_INVOICE) {
+      // 10. For non-posting docs (Proforma, Delivery Challan, Purchase Order), do NOT post to General Ledger
+      if (!isPostingDoc(documentType)) {
+        const docLabel =
+          documentType === DocumentType.PROFORMA_INVOICE
+            ? 'Proforma Invoice'
+            : documentType === DocumentType.DELIVERY_CHALLAN
+              ? 'Delivery Challan'
+              : 'Purchase Order';
         const notification = qr.manager.create(NotificationOrmEntity, {
           tenantId,
           userId,
-          title: `${documentType === DocumentType.PROFORMA_INVOICE ? 'Proforma Invoice' : 'Delivery Challan'} Created`,
-          message: `${invoiceNumber} to ${party.name} for ₹${finalTotal.toFixed(2)} created. Ready for conversion.`,
+          title: `${docLabel} Created`,
+          message: `${invoiceNumber} (${party.name}) for ₹${finalTotal.toFixed(2)} created. Ready for conversion.`,
           type: NotificationType.INVOICE_ISSUED,
           entityType: 'INVOICE',
           entityId: savedInvoice.id,
@@ -490,15 +545,25 @@ export class InvoiceService {
         return this.toDto(savedInvoice);
       }
 
-      // 11. If directly Issued Tax Invoice, Post Canonical Double-Entry Voucher
-      const voucher = await this.postSalesVoucherForInvoice(
-        qr,
-        tenantId,
-        companyId,
-        userId,
-        savedInvoice,
-        party,
-      );
+      // 11. If directly Issued Tax/Purchase Invoice, Post Canonical Double-Entry Voucher
+      const voucher =
+        documentType === DocumentType.PURCHASE_INVOICE
+          ? await this.postPurchaseVoucherForInvoice(
+              qr,
+              tenantId,
+              companyId,
+              userId,
+              savedInvoice,
+              party,
+            )
+          : await this.postSalesVoucherForInvoice(
+              qr,
+              tenantId,
+              companyId,
+              userId,
+              savedInvoice,
+              party,
+            );
 
       savedInvoice.voucherId = voucher.id;
       await qr.manager.save(savedInvoice);
@@ -543,6 +608,7 @@ export class InvoiceService {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException('An invoice must contain at least one line item.');
     }
+    assertSupportedDocumentType(dto.documentType);
 
     return this.uow.executeInTransaction(async (qr) => {
       const invoice = await qr.manager.findOne(InvoiceOrmEntity, {
@@ -568,7 +634,16 @@ export class InvoiceService {
         where: { id: dto.partyId, tenantId, companyId },
       });
       if (!party) {
-        throw new NotFoundException(`Customer party with ID '${dto.partyId}' not found.`);
+        throw new NotFoundException(`Party with ID '${dto.partyId}' not found.`);
+      }
+
+      const documentType = dto.documentType || invoice.documentType || DocumentType.TAX_INVOICE;
+      const purchaseSide = isPurchaseDoc(documentType);
+      if (purchaseSide && party.partyType === PartyType.CUSTOMER) {
+        throw new BadRequestException('Selected party is a Customer. Purchase bills and purchase orders require a Vendor party.');
+      }
+      if (!purchaseSide && party.partyType === PartyType.VENDOR) {
+        throw new BadRequestException('Selected party is a Vendor. Sales invoices require a Customer party.');
       }
 
       // 2. Verify branch
@@ -580,15 +655,23 @@ export class InvoiceService {
       }
 
       // 3. Resolve Place of Supply
-      const supplierStateCode = branch.stateCode || '27';
-      const posStateCode = dto.placeOfSupplyStateCode || party.billingStateCode || supplierStateCode;
+      const branchStateCode = branch.stateCode || '27';
+      const supplierStateCode = purchaseSide
+        ? (party.billingStateCode || branchStateCode)
+        : branchStateCode;
+      const posStateCode = purchaseSide
+        ? (dto.placeOfSupplyStateCode || branchStateCode)
+        : (dto.placeOfSupplyStateCode || party.billingStateCode || branchStateCode);
+      const recipientStateCode = purchaseSide
+        ? branchStateCode
+        : (party.billingStateCode || posStateCode);
+
       const posResult = resolvePlaceOfSupply({
         supplierStateCode,
-        recipientStateCode: party.billingStateCode || posStateCode,
+        recipientStateCode,
         placeOfSupplyStateCode: posStateCode,
       });
 
-      const documentType = dto.documentType || invoice.documentType || DocumentType.TAX_INVOICE;
       const isRcm = dto.isRcm !== undefined ? dto.isRcm : invoice.isRcm;
       const taxClassification = dto.taxClassification || invoice.taxClassification || TaxClassification.TAXABLE;
       const isZeroRatedOrExempt = [
@@ -708,19 +791,31 @@ export class InvoiceService {
       invoice.notes = dto.notes;
       invoice.termsAndConditions = dto.termsAndConditions;
 
-      // Transition handling for Draft Invoices (all non-draft invoices post directly)
+      // Transition handling for Draft Invoices (all non-draft posting invoices post directly)
       if (invoice.status === InvoiceStatus.DRAFT && !dto.isDraft) {
         invoice.status = InvoiceStatus.ISSUED;
         invoice.approvalStatus = ApprovalStatus.APPROVED;
-        const voucher = await this.postSalesVoucherForInvoice(
-          qr,
-          tenantId,
-          companyId,
-          userId,
-          invoice,
-          party,
-        );
-        invoice.voucherId = voucher.id;
+        if (isPostingDoc(documentType)) {
+          const voucher =
+            documentType === DocumentType.PURCHASE_INVOICE
+              ? await this.postPurchaseVoucherForInvoice(
+                  qr,
+                  tenantId,
+                  companyId,
+                  userId,
+                  invoice,
+                  party,
+                )
+              : await this.postSalesVoucherForInvoice(
+                  qr,
+                  tenantId,
+                  companyId,
+                  userId,
+                  invoice,
+                  party,
+                );
+          invoice.voucherId = voucher.id;
+        }
       }
 
       invoice.items = computedLineEntities;
@@ -730,45 +825,275 @@ export class InvoiceService {
     });
   }
 
-  async convertToTaxInvoice(
+  async previewConversion(
     tenantId: string,
     companyId: string,
-    userId: string,
     invoiceId: string,
-  ): Promise<InvoiceDto> {
+  ): Promise<{
+    invoice: InvoiceDto;
+    targetDocumentType: DocumentType;
+    suggestedBillNumber: string;
+    suggestedVoucherNumber: string;
+  }> {
     return this.uow.executeInTransaction(async (qr) => {
       const invoice = await qr.manager.findOne(InvoiceOrmEntity, {
         where: { id: invoiceId, tenantId, companyId },
         relations: ['party', 'items'],
       });
-
       if (!invoice) {
         throw new NotFoundException(`Invoice '${invoiceId}' not found.`);
       }
-
-      if (invoice.documentType === DocumentType.TAX_INVOICE) {
-        throw new BadRequestException('Document is already a Tax Invoice.');
+      if (
+        invoice.documentType === DocumentType.TAX_INVOICE ||
+        invoice.documentType === DocumentType.PURCHASE_INVOICE
+      ) {
+        throw new ConflictException(`Document is already converted to #${invoice.invoiceNumber}.`);
+      }
+      if (isNote(invoice.documentType)) {
+        throw new BadRequestException('A credit or debit note cannot be converted into an invoice.');
       }
 
-      // Generate next sequential Tax Invoice number
-      const invoiceCount = await qr.manager.count(InvoiceOrmEntity, {
-        where: { companyId, documentType: DocumentType.TAX_INVOICE },
-      });
-      const newInvoiceNumber = `INV-${String(invoiceCount + 1).padStart(5, '0')}`;
+      const targetType =
+        invoice.documentType === DocumentType.PURCHASE_ORDER
+          ? DocumentType.PURCHASE_INVOICE
+          : DocumentType.TAX_INVOICE;
 
-      invoice.documentType = DocumentType.TAX_INVOICE;
-      invoice.invoiceNumber = newInvoiceNumber;
-      invoice.status = InvoiceStatus.ISSUED;
-
-      // Post double-entry voucher
-      const voucher = await this.postSalesVoucherForInvoice(
+      const suggestedBillNumber = await this.peekNextBillNumber(
         qr,
         tenantId,
         companyId,
-        userId,
-        invoice,
-        invoice.party,
+        targetType,
+        invoice.branchId,
       );
+
+      const voucherType =
+        targetType === DocumentType.PURCHASE_INVOICE ? VoucherType.PURCHASE : VoucherType.SALES;
+      const suggestedVoucherNumber = await this.voucherService.previewSequenceNumber(
+        tenantId,
+        companyId,
+        voucherType,
+        'DEFAULT',
+        invoice.financialYearId,
+      );
+
+      return {
+        invoice: this.toDto(invoice),
+        targetDocumentType: targetType,
+        suggestedBillNumber,
+        suggestedVoucherNumber,
+      };
+    });
+  }
+
+  async checkConversionNumbers(
+    tenantId: string,
+    companyId: string,
+    billNumber?: string,
+    voucherNumber?: string,
+    financialYearId?: string,
+  ): Promise<{
+    billNumberAvailable: boolean;
+    voucherNumberAvailable: boolean;
+  }> {
+    return this.uow.executeInTransaction(async (qr) => {
+      let billNumberAvailable = true;
+      const trimmedBill = billNumber?.trim();
+      if (trimmedBill) {
+        const dupBill = await qr.manager
+          .createQueryBuilder(InvoiceOrmEntity, 'inv')
+          .where('inv.tenantId = :tenantId', { tenantId })
+          .andWhere('inv.companyId = :companyId', { companyId })
+          .andWhere('LOWER(inv.invoiceNumber) = LOWER(:num)', { num: trimmedBill })
+          .getOne();
+        billNumberAvailable = !dupBill;
+      }
+
+      let voucherNumberAvailable = true;
+      const trimmedVoucher = voucherNumber?.trim();
+      if (trimmedVoucher) {
+        const taken = await this.voucherService.isVoucherNumberTaken(
+          tenantId,
+          companyId,
+          trimmedVoucher,
+          financialYearId,
+        );
+        voucherNumberAvailable = !taken;
+      }
+
+      return { billNumberAvailable, voucherNumberAvailable };
+    });
+  }
+
+  private async peekNextBillNumber(
+    qr: any,
+    tenantId: string,
+    companyId: string,
+    targetType: DocumentType,
+    branchId?: string,
+  ): Promise<string> {
+    if (this.numberingService) {
+      const series = await this.numberingService
+        .getActiveSeriesForDocType(companyId, targetType, branchId)
+        .catch(() => null);
+      if (series && !series.isManual) {
+        const prev = await this.numberingService
+          .previewNextNumber(series.id)
+          .catch(() => null);
+        if (prev?.previewNumber) return prev.previewNumber;
+      }
+    }
+    const prefix = docPrefix(targetType);
+    const existingRows = await qr.manager
+      .createQueryBuilder(InvoiceOrmEntity, 'inv')
+      .select('inv.invoiceNumber', 'invoiceNumber')
+      .where('inv.tenantId = :tenantId', { tenantId })
+      .andWhere('inv.companyId = :companyId', { companyId })
+      .andWhere('inv.documentType = :targetType', { targetType })
+      .getRawMany();
+    let maxSeq = existingRows.length;
+    const used = new Set<string>();
+    for (const r of existingRows) {
+      const num = String(r.invoiceNumber || '');
+      used.add(num.toLowerCase());
+      const m = num.match(/(\d+)$/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > maxSeq) maxSeq = n;
+      }
+    }
+    let nextSeq = maxSeq + 1;
+    let candidate = `${prefix}-${String(nextSeq).padStart(5, '0')}`;
+    while (used.has(candidate.toLowerCase())) {
+      nextSeq += 1;
+      candidate = `${prefix}-${String(nextSeq).padStart(5, '0')}`;
+    }
+    return candidate;
+  }
+
+  async convertToTaxInvoice(
+    tenantId: string,
+    companyId: string,
+    userId: string,
+    invoiceId: string,
+    opts?: { billNumber?: string; voucherNumber?: string; billDate?: string },
+  ): Promise<InvoiceDto> {
+    return this.uow.executeInTransaction(async (qr) => {
+      // Lock the PO row first (no outer joins) so two concurrent users cannot convert the same PO.
+      const locked = await qr.manager
+        .createQueryBuilder(InvoiceOrmEntity, 'inv')
+        .setLock('pessimistic_write')
+        .where('inv.id = :invoiceId', { invoiceId })
+        .andWhere('inv.tenantId = :tenantId', { tenantId })
+        .andWhere('inv.companyId = :companyId', { companyId })
+        .getOne();
+
+      if (!locked) {
+        throw new NotFoundException(`Invoice '${invoiceId}' not found.`);
+      }
+
+      if (
+        locked.documentType === DocumentType.TAX_INVOICE ||
+        locked.documentType === DocumentType.PURCHASE_INVOICE
+      ) {
+        throw new ConflictException(
+          `This document was already converted to #${locked.invoiceNumber}.`,
+        );
+      }
+      if (isNote(locked.documentType)) {
+        throw new BadRequestException('A credit or debit note cannot be converted into an invoice.');
+      }
+
+      const invoice = await qr.manager.findOneOrFail(InvoiceOrmEntity, {
+        where: { id: invoiceId, tenantId, companyId },
+        relations: ['party', 'items'],
+      });
+
+      const targetType =
+        invoice.documentType === DocumentType.PURCHASE_ORDER
+          ? DocumentType.PURCHASE_INVOICE
+          : DocumentType.TAX_INVOICE;
+
+      let newInvoiceNumber: string;
+      const customBillNumber = opts?.billNumber?.trim();
+      if (customBillNumber) {
+        const dup = await qr.manager
+          .createQueryBuilder(InvoiceOrmEntity, 'inv')
+          .where('inv.tenantId = :tenantId', { tenantId })
+          .andWhere('inv.companyId = :companyId', { companyId })
+          .andWhere('LOWER(inv.invoiceNumber) = LOWER(:num)', { num: customBillNumber })
+          .getOne();
+        if (dup) {
+          throw new ConflictException(
+            `Bill number "${customBillNumber}" already exists. Please choose another number.`,
+          );
+        }
+        newInvoiceNumber = customBillNumber;
+      } else {
+        // Advisory lock per company+docType so concurrent conversions of different POs never pick the same fallback number.
+        await qr.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`${companyId}:${targetType}`]);
+        if (this.numberingService) {
+          const series = await this.numberingService
+            .getActiveSeriesForDocType(companyId, targetType, invoice.branchId)
+            .catch(() => null);
+          if (series && !series.isManual) {
+            const alloc = await this.numberingService.allocateNextNumber(
+              series.id,
+              invoice.id,
+              userId,
+              undefined,
+              qr.manager,
+            );
+            newInvoiceNumber = alloc.allocatedNumber;
+          } else {
+            newInvoiceNumber = await this.peekNextBillNumber(
+              qr,
+              tenantId,
+              companyId,
+              targetType,
+              invoice.branchId,
+            );
+          }
+        } else {
+          newInvoiceNumber = await this.peekNextBillNumber(
+            qr,
+            tenantId,
+            companyId,
+            targetType,
+            invoice.branchId,
+          );
+        }
+      }
+
+      if (opts?.billDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.billDate)) {
+        invoice.invoiceDate = opts.billDate;
+      }
+      invoice.documentType = targetType;
+      invoice.invoiceNumber = newInvoiceNumber;
+      invoice.status = InvoiceStatus.ISSUED;
+
+      const customVoucherNumber = opts?.voucherNumber?.trim() || undefined;
+
+      // Post double-entry voucher (validates customVoucherNumber uniqueness or allocates atomically)
+      const voucher =
+        targetType === DocumentType.PURCHASE_INVOICE
+          ? await this.postPurchaseVoucherForInvoice(
+              qr,
+              tenantId,
+              companyId,
+              userId,
+              invoice,
+              invoice.party,
+              customVoucherNumber,
+            )
+          : await this.postSalesVoucherForInvoice(
+              qr,
+              tenantId,
+              companyId,
+              userId,
+              invoice,
+              invoice.party,
+              customVoucherNumber,
+            );
 
       invoice.voucherId = voucher.id;
       const updated = await qr.manager.save(invoice);
@@ -822,6 +1147,26 @@ export class InvoiceService {
         throw new BadRequestException('Invoice is already cancelled.');
       }
 
+      // A note is cancelled by reversing its own voucher, so the adjustment leaves the books too.
+      if (isNote(invoice.documentType)) {
+        if (!this.noteService) throw new BadRequestException('Notes are not available.');
+        await this.noteService.cancelNoteWithin(qr, tenantId, companyId, userId, invoice, reason);
+        return this.toDto(invoice);
+      }
+
+      // An invoice that notes still adjust must keep standing; cancel those notes first.
+      const activeNotes: { invoiceNumber: string }[] = await qr.query(
+        `SELECT invoice_number AS "invoiceNumber" FROM invoices
+          WHERE tenant_id = $1 AND status <> 'CANCELLED'
+            AND (original_invoice_id = $2 OR ($3::uuid IS NOT NULL AND original_voucher_id = $3::uuid))`,
+        [tenantId, invoice.id, invoice.voucherId || null],
+      );
+      if (activeNotes.length) {
+        throw new BadRequestException(
+          `${activeNotes.map((n) => n.invoiceNumber).join(', ')} ${activeNotes.length === 1 ? 'adjusts' : 'adjust'} this invoice. Cancel ${activeNotes.length === 1 ? 'that note' : 'those notes'} first.`,
+        );
+      }
+
       invoice.status = InvoiceStatus.CANCELLED;
       const updated = await qr.manager.save(invoice);
 
@@ -844,6 +1189,7 @@ export class InvoiceService {
     userId: string,
     invoice: InvoiceOrmEntity,
     party: PartyOrmEntity,
+    voucherNumber?: string,
   ) {
     // Resolve the company's ledgers once; prefer stable systemKey / gstTaxType
     // over fuzzy name matching so we never (e.g.) credit Input CGST instead of
@@ -943,8 +1289,8 @@ export class InvoiceService {
 
       // Cess -> dedicated Output Cess liability ledger (never folded into Sales).
       if (cess.greaterThan(0)) {
-        const cessLedgerId = await this.resolveOrCreateOutputCessLedger(
-          qr, tenantId, companyId, allLedgers,
+        const cessLedgerId = await this.resolveOrCreateCessLedger(
+          qr, tenantId, companyId, allLedgers, 'OUTPUT',
         );
         entries.push({ ledgerId: cessLedgerId, entryType: EntryType.CREDIT, amount: cess.toFixed(4) });
       }
@@ -997,6 +1343,7 @@ export class InvoiceService {
         financialYearId: invoice.financialYearId,
         voucherType: VoucherType.SALES,
         voucherDate: invoice.invoiceDate,
+        voucherNumber,
         narration: `Tax Invoice #${invoice.invoiceNumber} to ${party.name}`,
         entries,
       },
@@ -1005,22 +1352,180 @@ export class InvoiceService {
   }
 
   /**
-   * Returns the id of the company's Output Cess liability ledger, provisioning a
-   * locked system ledger under "Duties & Taxes" if none exists. GST compensation
-   * cess must be booked as a liability, never folded into Sales revenue.
+   * Posts a canonical double-entry PURCHASE voucher for a Purchase Bill:
+   * Dr Purchase / Expense (taxable) + Dr Input GST (CGST/SGST/IGST/Cess)
+   * Cr Vendor (Sundry Creditors) (total) +/- Round Off.
    */
-  private async resolveOrCreateOutputCessLedger(
+  private async postPurchaseVoucherForInvoice(
+    qr: any,
+    tenantId: string,
+    companyId: string,
+    userId: string,
+    invoice: InvoiceOrmEntity,
+    party: PartyOrmEntity,
+    voucherNumber?: string,
+  ) {
+    const allLedgers: LedgerOrmEntity[] = await qr.manager
+      .createQueryBuilder(LedgerOrmEntity, 'ledger')
+      .where('ledger.tenant_id = :tenantId', { tenantId })
+      .andWhere('ledger.company_id = :companyId', { companyId })
+      .getMany();
+
+    const bySystemKey = (key: string): LedgerOrmEntity | undefined =>
+      allLedgers.find((l) => l.systemKey === key);
+
+    const byInputGst = (taxType: string): LedgerOrmEntity | undefined =>
+      allLedgers.find((l) => {
+        const nameU = l.name.toUpperCase();
+        const isInput =
+          (l.systemKey || '').toUpperCase().includes('INPUT') ||
+          nameU.startsWith('INPUT') ||
+          nameU.includes('INPUT');
+        if (!isInput) return false;
+        if (l.gstTaxType && String(l.gstTaxType).toUpperCase() === taxType) return true;
+        return nameU.includes(taxType);
+      });
+
+    // 1. Vendor (Sundry Creditor) ledger
+    let vendorLedgerId = party.ledgerId;
+    if (!vendorLedgerId) {
+      const defaultCreditor = await qr.manager
+        .createQueryBuilder(LedgerOrmEntity, 'ledger')
+        .innerJoin('ledger.group', 'grp')
+        .where('ledger.tenant_id = :tenantId', { tenantId })
+        .andWhere('ledger.company_id = :companyId', { companyId })
+        .andWhere('grp.name ILIKE :grp', { grp: '%Creditor%' })
+        .getOne();
+      if (!defaultCreditor) {
+        throw new BadRequestException('No Sundry Creditors ledger configured for purchase billing.');
+      }
+      vendorLedgerId = defaultCreditor.id;
+    }
+
+    // 2. Purchase ledger
+    const purchaseLedger =
+      bySystemKey('LED_PURCHASE_GST_DOMESTIC') ||
+      (await qr.manager
+        .createQueryBuilder(LedgerOrmEntity, 'ledger')
+        .where('ledger.tenant_id = :tenantId', { tenantId })
+        .andWhere('ledger.company_id = :companyId', { companyId })
+        .andWhere('ledger.name ILIKE :name', { name: '%Purchase%' })
+        .getOne());
+    if (!purchaseLedger) {
+      throw new BadRequestException('No Purchase ledger account found for company.');
+    }
+
+    // 3. INPUT tax ledgers
+    const cgstLedger = bySystemKey('LED_CGST_INPUT') || byInputGst('CGST');
+    const sgstLedger = bySystemKey('LED_SGST_INPUT') || byInputGst('SGST');
+    const igstLedger = bySystemKey('LED_IGST_INPUT') || byInputGst('IGST');
+
+    const subtotal = new Decimal(invoice.subtotalAmount || 0);
+    const cgst = new Decimal(invoice.cgstAmount || 0);
+    const sgst = new Decimal(invoice.sgstAmount || 0);
+    const igst = new Decimal(invoice.igstAmount || 0);
+    const cess = new Decimal(invoice.cessAmount || 0);
+    const roundedTotal = new Decimal(invoice.totalAmount || 0);
+    const isRcm = Boolean(invoice.isRcm);
+
+    const vendLedgerId: string = vendorLedgerId as string;
+    const entries: { ledgerId: string; entryType: EntryType; amount: string }[] = [];
+
+    if (isRcm) {
+      entries.push({ ledgerId: purchaseLedger.id, entryType: EntryType.DEBIT, amount: subtotal.toFixed(4) });
+      entries.push({ ledgerId: vendLedgerId, entryType: EntryType.CREDIT, amount: subtotal.toFixed(4) });
+    } else {
+      entries.push({ ledgerId: vendLedgerId, entryType: EntryType.CREDIT, amount: roundedTotal.toFixed(4) });
+      entries.push({ ledgerId: purchaseLedger.id, entryType: EntryType.DEBIT, amount: subtotal.toFixed(4) });
+
+      if (cgst.greaterThan(0)) {
+        if (!cgstLedger) throw new BadRequestException('No Input CGST ledger configured for company.');
+        entries.push({ ledgerId: cgstLedger.id, entryType: EntryType.DEBIT, amount: cgst.toFixed(4) });
+      }
+      if (sgst.greaterThan(0)) {
+        if (!sgstLedger) throw new BadRequestException('No Input SGST ledger configured for company.');
+        entries.push({ ledgerId: sgstLedger.id, entryType: EntryType.DEBIT, amount: sgst.toFixed(4) });
+      }
+      if (igst.greaterThan(0)) {
+        if (!igstLedger) throw new BadRequestException('No Input IGST ledger configured for company.');
+        entries.push({ ledgerId: igstLedger.id, entryType: EntryType.DEBIT, amount: igst.toFixed(4) });
+      }
+      if (cess.greaterThan(0)) {
+        const cessLedgerId = await this.resolveOrCreateCessLedger(
+          qr, tenantId, companyId, allLedgers, 'INPUT',
+        );
+        entries.push({ ledgerId: cessLedgerId, entryType: EntryType.DEBIT, amount: cess.toFixed(4) });
+      }
+
+      const exactDebits = subtotal.plus(cgst).plus(sgst).plus(igst).plus(cess);
+      const roundOff = roundedTotal.minus(exactDebits); // >0 => vendor credit > debits => need extra debit
+      if (!roundOff.isZero()) {
+        const roundOffLedger =
+          bySystemKey('LED_ROUND_OFF') ||
+          allLedgers.find((l) => {
+            const n = l.name.toUpperCase();
+            return n.includes('ROUND OFF') || n.includes('ROUND-OFF') || n.includes('ROUNDING');
+          });
+        if (roundOffLedger) {
+          entries.push({
+            ledgerId: roundOffLedger.id,
+            entryType: roundOff.greaterThan(0) ? EntryType.DEBIT : EntryType.CREDIT,
+            amount: roundOff.abs().toFixed(4),
+          });
+        } else {
+          entries[0]!.amount = exactDebits.toFixed(4);
+        }
+      }
+    }
+
+    let debits = new Decimal(0);
+    let credits = new Decimal(0);
+    for (const e of entries) {
+      if (e.entryType === EntryType.DEBIT) debits = debits.plus(new Decimal(e.amount));
+      else credits = credits.plus(new Decimal(e.amount));
+    }
+    if (!debits.minus(credits).isZero()) {
+      throw new BadRequestException(
+        `Purchase voucher for bill ${invoice.invoiceNumber} does not balance ` +
+          `(Dr ${debits.toFixed(2)} vs Cr ${credits.toFixed(2)}). Check GST/Round Off ledger configuration.`,
+      );
+    }
+
+    return await this.voucherService.createAndPostVoucher(
+      tenantId,
+      companyId,
+      userId,
+      {
+        branchId: invoice.branchId,
+        financialYearId: invoice.financialYearId,
+        voucherType: VoucherType.PURCHASE,
+        voucherDate: invoice.invoiceDate,
+        voucherNumber,
+        narration: `Purchase Bill #${invoice.invoiceNumber} from ${party.name}`,
+        entries,
+      },
+      `invoice-voucher-${invoice.id}`,
+    );
+  }
+
+  /**
+   * Returns the id of the company's Output/Input Cess ledger, provisioning a
+   * locked system ledger under "Duties & Taxes" if none exists.
+   */
+  private async resolveOrCreateCessLedger(
     qr: any,
     tenantId: string,
     companyId: string,
     allLedgers: LedgerOrmEntity[],
+    direction: 'OUTPUT' | 'INPUT' = 'OUTPUT',
   ): Promise<string> {
+    const sysKey = direction === 'INPUT' ? 'LED_CESS_INPUT' : 'LED_CESS_OUTPUT';
     const existing = allLedgers.find((l) => {
       const n = l.name.toUpperCase();
       return (
-        l.systemKey === 'LED_CESS_OUTPUT' ||
-        (l.gstTaxType && String(l.gstTaxType).toUpperCase() === 'CESS' && n.includes('OUTPUT')) ||
-        (n.includes('OUTPUT') && n.includes('CESS'))
+        l.systemKey === sysKey ||
+        (l.gstTaxType && String(l.gstTaxType).toUpperCase() === 'CESS' && n.includes(direction)) ||
+        (n.includes(direction) && n.includes('CESS'))
       );
     });
     if (existing) return existing.id;
@@ -1044,9 +1549,9 @@ export class InvoiceService {
       tenantId,
       companyId,
       groupId: dutiesGroup.id,
-      code: '2119',
-      name: 'Output Cess',
-      systemKey: 'LED_CESS_OUTPUT',
+      code: direction === 'INPUT' ? '2118' : '2119',
+      name: direction === 'INPUT' ? 'Input Cess' : 'Output Cess',
+      systemKey: sysKey,
       isLocked: true,
       isSystem: true,
       gstTaxType: 'CESS' as any,
@@ -1134,6 +1639,11 @@ export class InvoiceService {
       notes: inv.notes,
       termsAndConditions: inv.termsAndConditions,
       voucherId: inv.voucherId,
+      originalVoucherId: inv.originalVoucherId ?? undefined,
+      originalInvoiceId: inv.originalInvoiceId ?? undefined,
+      originalDocumentNumber: inv.originalDocumentNumber ?? undefined,
+      originalDocumentDate: inv.originalDocumentDate ?? undefined,
+      noteReason: inv.noteReason ?? undefined,
       approvalStatus: inv.approvalStatus,
       approvedBy: inv.approvedBy,
       approvedAt: inv.approvedAt?.toISOString(),

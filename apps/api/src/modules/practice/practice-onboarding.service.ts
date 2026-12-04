@@ -268,6 +268,7 @@ export class PracticeOnboardingService {
           buffer: pdfBuffer,
           size: pdfBuffer.length,
         } as Express.Multer.File,
+        { system: true },
       );
       await this.uow.executeInTransaction(async (qr) => {
         await qr.manager.update(
@@ -459,7 +460,7 @@ export class PracticeOnboardingService {
         buffer: pdfBuffer,
         size: pdfBuffer.length,
       } as Express.Multer.File,
-      { folderId: agreementsFolder?.id },
+      { folderId: agreementsFolder?.id, system: true },
     );
 
     await this.uow.executeInTransaction(async (qr) => {
@@ -506,6 +507,7 @@ export class PracticeOnboardingService {
           buffer: imgBuf,
           size: imgBuf.length,
         } as Express.Multer.File,
+        { system: true },
       );
       signatureFileId = sigFile.id;
     }
@@ -540,6 +542,7 @@ export class PracticeOnboardingService {
         buffer: stampedPdf,
         size: stampedPdf.length,
       } as Express.Multer.File,
+      { system: true },
     );
 
     await this.uow.executeInTransaction(async (qr) => {

@@ -7,6 +7,7 @@ import { NotificationService } from './notification.service';
 import { NotificationSettingsService } from './notification-settings.service';
 import { NotificationSchedulerService } from './notification-scheduler.service';
 import { NotificationController } from './notification.controller';
+import { MessageDeliveryService } from './message-delivery.service';
 
 @Module({
   imports: [
@@ -21,11 +22,13 @@ import { NotificationController } from './notification.controller';
     NotificationService,
     NotificationSettingsService,
     NotificationSchedulerService,
+    MessageDeliveryService,
   ],
   exports: [
     NotificationService,
     NotificationSettingsService,
     NotificationSchedulerService,
+    MessageDeliveryService,
   ],
 })
 export class NotificationModule {}

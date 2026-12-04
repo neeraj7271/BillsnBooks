@@ -4,7 +4,7 @@ import { TenantOrmEntity } from '../../infrastructure/persistence/entities/tenan
 import { CompanyOrmEntity } from '../../infrastructure/persistence/entities/company.orm-entity';
 import { VoucherOrmEntity } from '../../infrastructure/persistence/entities/voucher.orm-entity';
 import { InvoiceOrmEntity } from '../../infrastructure/persistence/entities/invoice.orm-entity';
-import { InvoiceStatus, VoucherStatus } from '@platform/shared-types';
+import { DocumentType, InvoiceStatus, VoucherStatus } from '@platform/shared-types';
 
 @Injectable()
 export class MetricsService {
@@ -33,7 +33,7 @@ export class MetricsService {
         tenantCount = await qr.manager.count(TenantOrmEntity);
         companyCount = await qr.manager.count(CompanyOrmEntity);
         openInvoicesCount = await qr.manager.count(InvoiceOrmEntity, {
-          where: { status: InvoiceStatus.ISSUED },
+          where: { status: InvoiceStatus.ISSUED, documentType: DocumentType.TAX_INVOICE },
         });
         postedVouchersCount = await qr.manager.count(VoucherOrmEntity, {
           where: { status: VoucherStatus.POSTED },

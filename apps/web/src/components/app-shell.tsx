@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { Sidebar } from './sidebar';
 import { TopHeader } from './top-header';
 import { PageErrorBoundary } from './error-boundary';
+import { isSignedIn } from '@/lib/api-client';
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -16,7 +17,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
 
   const isAuthRoute = pathname.startsWith('/auth');
-  const isPublicRoute = isAuthRoute || pathname.startsWith('/reports/shared');
+  const isSuperAdminRoute = pathname.startsWith('/super-admin');
+  const isPublicRoute = isAuthRoute || isSuperAdminRoute || pathname.startsWith('/reports/shared') || pathname.startsWith('/i/');
 
   useEffect(() => {
     try {
@@ -25,8 +27,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         setIsCollapsed(stored === 'true');
       }
 
-      const token = localStorage.getItem('antigravity_access_token');
-      if (!isPublicRoute && !token) {
+      if (!isPublicRoute && !isSignedIn()) {
         setIsAuthenticated(false);
         router.replace('/auth/login');
         return;
@@ -50,6 +51,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       return next;
     });
   };
+
+  if (isSuperAdminRoute) {
+    return <>{children}</>;
+  }
 
   if (isPublicRoute) {
     return (

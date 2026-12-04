@@ -143,26 +143,6 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       },
     },
     {
-      id: 'nav-banking',
-      title: 'Banking & BRS Dashboard',
-      category: 'Navigation',
-      icon: CreditCard,
-      action: () => {
-        router.push('/banking');
-        onClose();
-      },
-    },
-    {
-      id: 'nav-discovery',
-      title: 'Unbilled Sales Discovery',
-      category: 'Navigation',
-      icon: Compass,
-      action: () => {
-        router.push('/banking/discovery');
-        onClose();
-      },
-    },
-    {
       id: 'nav-imports',
       title: 'Bulk Import Register',
       category: 'Navigation',

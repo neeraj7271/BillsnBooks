@@ -2,7 +2,7 @@
 import { logger } from '@/lib/logger';
 
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import { apiClient, DEFAULT_COMPANY_ID } from './api-client';
+import { apiClient, DEFAULT_COMPANY_ID, isSignedIn } from './api-client';
 
 export interface CompanyBranch {
   id: string;
@@ -66,9 +66,8 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
 
   const fetchSettings = useCallback(async (targetCompanyId: string) => {
     if (typeof window !== 'undefined') {
-      const token = localStorage.getItem('antigravity_access_token');
       const isAuthPage = window.location.pathname.startsWith('/auth');
-      if (!token || isAuthPage) {
+      if (!isSignedIn() || isAuthPage) {
         setActiveSettings({});
         return;
       }
@@ -83,23 +82,35 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
 
   const fetchCompanies = async () => {
     if (typeof window !== 'undefined') {
-      const token = localStorage.getItem('antigravity_access_token');
       const isAuthPage = window.location.pathname.startsWith('/auth');
-      if (!token || isAuthPage) {
+      if (!isSignedIn() || isAuthPage) {
         setCompanies([]);
         setLoading(false);
         return;
       }
     }
     try {
-      const data = await apiClient.listCompanies();
-      const companyList = data || [];
+      const data = await apiClient.listCompanies({ limit: 50 });
+      let companyList: Company[] = Array.isArray(data) ? data : data?.items || [];
+
+      // Ensure stored activeCompanyId is loaded even if outside the initial 50
+      let currentId = activeCompanyId;
+      if (currentId && currentId !== DEFAULT_COMPANY_ID && !companyList.some((c: any) => c.id === currentId)) {
+        try {
+          const active = await apiClient.getCompany(currentId);
+          if (active?.id) {
+            companyList = [active, ...companyList];
+          }
+        } catch {
+          // Not found or inaccessible — fall back to first company below
+        }
+      }
+
       setCompanies(companyList);
 
       // If activeCompanyId not in list, fallback to first company or DEFAULT
-      let currentId = activeCompanyId;
       if (companyList.length > 0) {
-        const found = companyList.find((c: any) => c.id === activeCompanyId);
+        const found = companyList.find((c: any) => c.id === currentId);
         if (!found) {
           currentId = companyList[0].id;
           setActiveCompanyIdState(currentId);
@@ -130,6 +141,16 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
     setActiveCompanyIdState(id);
     if (typeof window !== 'undefined') {
       localStorage.setItem('antigravity_active_company_id', id);
+    }
+    if (id && !companies.some((c) => c.id === id)) {
+      apiClient
+        .getCompany(id)
+        .then((comp) => {
+          if (comp?.id) {
+            setCompanies((prev) => (prev.some((x) => x.id === comp.id) ? prev : [comp, ...prev]));
+          }
+        })
+        .catch(() => {});
     }
   };
 

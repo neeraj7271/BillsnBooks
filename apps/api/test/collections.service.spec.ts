@@ -4,6 +4,7 @@ import { CollectionsService } from '../src/modules/collections/collections.servi
 import { UnitOfWorkService } from '../src/infrastructure/persistence/unit-of-work/unit-of-work.service';
 import { VoucherService } from '../src/modules/voucher/voucher.service';
 import { InvoiceService } from '../src/modules/invoice/invoice.service';
+import { WhatsAppService } from '../src/modules/whatsapp/whatsapp.service';
 import {
   RecurringFrequency,
   PaymentLinkProvider,
@@ -42,6 +43,7 @@ describe('CollectionsService', () => {
         { provide: UnitOfWorkService, useValue: mockUow },
         { provide: VoucherService, useValue: mockVoucherService },
         { provide: InvoiceService, useValue: mockInvoiceService },
+        { provide: WhatsAppService, useValue: { queueReminder: jest.fn() } },
       ],
     }).compile();
 

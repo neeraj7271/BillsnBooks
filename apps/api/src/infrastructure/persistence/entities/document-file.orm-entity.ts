@@ -88,6 +88,10 @@ export class DocumentFileOrmEntity {
   @Column({ name: 'deleted_at', type: 'timestamptz', nullable: true })
   deletedAt?: Date | null;
 
+  /** Set when a deleted file's stored object was permanently removed after the retention period. */
+  @Column({ name: 'purged_at', type: 'timestamptz', nullable: true })
+  purgedAt?: Date | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;
 }

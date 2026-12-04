@@ -410,7 +410,10 @@ export class SettingsService {
   }
 
   async getBrandingAsset(companyId: string, storageKey: string) {
-    if (!storageKey || !storageKey.startsWith(`branding/${companyId}/`)) {
+    // Exactly branding/<companyId>/<file>: no "..", no sub-paths, so the key can
+    // never reach another company's or tenant's files.
+    const name = storageKey?.startsWith(`branding/${companyId}/`) ? storageKey.slice(`branding/${companyId}/`.length) : '';
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name) || name.includes('..')) {
       throw new BadRequestException('Invalid branding asset key.');
     }
     return await this.storage.get(storageKey);

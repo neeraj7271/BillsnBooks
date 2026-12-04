@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import * as cookieParser from 'cookie-parser';
+import helmet from 'helmet';
 import { json, urlencoded } from 'express';
 import { AppModule } from './app.module';
 import { GlobalExceptionFilter } from './common/filters/domain-exception.filter';
@@ -17,6 +18,32 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
   const isProduction = process.env.NODE_ENV === 'production';
+
+  // Security headers. The API serves JSON, files and report HTML, so its CSP
+  // allows nothing to run except on the Swagger docs, which need their own
+  // scripts and styles. The resource policy is same-site so the web app
+  // (a sibling subdomain, or another localhost port in development) can still
+  // load images and files from the API.
+  const apiHelmet = helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'none'"],
+        imgSrc: ["'self'", 'data:'],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'none'"],
+        formAction: ["'none'"],
+      },
+    },
+    crossOriginResourcePolicy: { policy: 'same-site' },
+  });
+  const docsHelmet = helmet({
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: 'same-site' },
+  });
+  app.use((req: any, res: any, next: any) =>
+    String(req.path || req.url).startsWith('/v1/docs') ? docsHelmet(req, res, next) : apiHelmet(req, res, next),
+  );
   const allowedOrigins = (process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || '')
     .split(',')
     .map((o) => o.trim())
@@ -44,7 +71,18 @@ async function bootstrap() {
 
   // Support high-resolution company logos, signatures, and document payloads (up to 25MB)
   // Registered after enableCors so malformed JSON (400) / payload too large (413) still include CORS headers.
-  app.use(json({ limit: '25mb' }));
+  app.use(
+    json({
+      limit: '25mb',
+      // Payment webhooks are signed over the exact bytes received, so keep them.
+      verify: (req: any, _res, buf) => {
+        const url = String(req.originalUrl || req.url || '');
+        if (url.startsWith('/v1/billing/webhooks/') || url.startsWith('/v1/whatsapp/webhook')) {
+          req.rawBody = buf.toString('utf8');
+        }
+      },
+    }),
+  );
   app.use(urlencoded({ extended: true, limit: '25mb' }));
 
   // Request logger for QA audit trail

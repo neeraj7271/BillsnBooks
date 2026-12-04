@@ -1,9 +1,11 @@
 import React from 'react';
+import { brandingAssetUrl } from './types';
 import { DateText, MoneyText, Badge, QrCode } from '@platform/ui';
 import { formatPartyTaxIdentity, INDIAN_GST_STATES } from '@platform/shared-types';
 import { ShieldCheck, Landmark, CheckCircle2 } from 'lucide-react';
 import { numberToIndianWords } from '@/lib/number-to-words';
 import type { InvoiceTemplateProps } from './types';
+import { getDocumentTemplateLabels } from './doc-labels';
 import '@/app/invoices/print.css';
 
 export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTemplateProps) {
@@ -38,15 +40,16 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
     : 'Registered Office Address';
 
   // Branding, Signature, QR, and Terms
-  const logoUrl = settings?.['branding.logo_url'] || company?.logoUrl || null;
-  const signatureUrl = settings?.['branding.signature_url'] || null;
+  const logoUrl = brandingAssetUrl(settings?.['branding.logo_url'] || company?.logoUrl);
+  const signatureUrl = brandingAssetUrl(settings?.['branding.signature_url']);
   const signatureType = settings?.['branding.signature_type'] || (signatureUrl ? 'IMAGE' : 'IMAGE');
   const dscSignerName = settings?.['branding.dsc_signer_name'] || 'Authorised Signatory';
   const dscDesignation = settings?.['branding.dsc_designation'] || 'Authorised Signatory';
   const dscCertDetails = settings?.['branding.dsc_cert_details'] || 'Class-3 Digital Signature Certificate';
   const showSignature = settings?.['document.show_signature'] !== false;
   const showQrCode = settings?.['document.show_qr_code'] !== false;
-  const upiId = settings?.['document.upi_id'] || 'acme@hdfcbank';
+  // Only the business's own UPI ID: never a placeholder, or customers could pay the wrong account.
+  const upiId: string = String(settings?.['document.upi_id'] || '').trim();
   const termsAndConditions =
     settings?.['document.terms_and_conditions'] ||
     invoice.notes ||
@@ -64,6 +67,9 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
             <img
               src={logoUrl}
               alt={companyName}
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = 'none';
+              }}
               className="h-20 w-20 max-h-[82px] max-w-[82px] object-contain shrink-0 self-center"
             />
           ) : (
@@ -74,10 +80,10 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <span className="px-1.5 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-brand-subtle text-brand-text print:bg-white print:text-black">
-                {isCompanyGstRegistered ? 'TAX INVOICE' : 'INVOICE'}
+                {getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered).badge}
               </span>
               <span className="text-[10px] text-secondary print:text-black font-medium">
-                {isCompanyGstRegistered ? '• Rule 46 Compliant' : '• Commercial Invoice'}
+                {getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered).compactTag}
               </span>
             </div>
             <h1 className="text-xl font-black text-primary mt-1 tracking-tight leading-snug">{companyName}</h1>
@@ -103,7 +109,7 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
 
         <div className="text-right shrink-0">
           <span className="text-[10px] font-bold uppercase tracking-wider text-secondary print:text-black block">
-            INVOICE NUMBER
+            {getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered).numberLabel}
           </span>
           <span className="text-2xl font-black font-mono text-brand-text print:text-black block whitespace-nowrap tracking-tight">
             {invoice.invoiceNumber}
@@ -130,7 +136,7 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
         <div className="p-4 rounded-xl bg-surface-sunken print:bg-white print:border print:border-default flex flex-col justify-between space-y-2">
           <div>
             <div className="text-[10px] font-bold uppercase tracking-wider text-secondary print:text-black mb-1.5">
-              Billed To (Customer):
+              {getDocumentTemplateLabels(invoice.documentType, isCompanyGstRegistered).partyLabel}
             </div>
             <div className="font-black text-sm text-primary leading-snug">{partyName}</div>
             {partyTradeName && <div className="text-xs text-secondary mt-0.5">Trade: {partyTradeName}</div>}
@@ -164,21 +170,10 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-secondary print:text-black mb-1.5">
                 <Landmark className="w-3.5 h-3.5 text-brand-text print:text-black" />
-                <span>Remittance Bank Details:</span>
+                <span>Payment Details:</span>
               </div>
-              <div className="font-black text-primary text-xs">HDFC Bank Limited</div>
               <div className="font-mono text-xs text-primary print:text-black mt-1.5 space-y-0.5">
-                <div>
-                  <span className="text-secondary print:text-black">Current A/c:</span>{' '}
-                  <span className="font-bold text-primary print:text-black">50200012345678</span>
-                </div>
-                <div>
-                  <span className="text-secondary print:text-black">IFSC Code:</span>{' '}
-                  <span className="font-bold text-primary print:text-black">HDFC0000060</span>
-                </div>
-                <div className="truncate">
-                  <span className="text-secondary print:text-black">Branch:</span> Nariman Point Commercial Hub
-                </div>
+                {!upiId && <div className="text-secondary print:text-black">Please contact us for payment details.</div>}
                 {upiId && (
                   <div className="truncate">
                     <span className="text-secondary print:text-black">UPI ID:</span>{' '}
@@ -188,7 +183,7 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
               </div>
             </div>
 
-            {showQrCode && (
+            {showQrCode && upiId && (
               <div className="text-center shrink-0 flex flex-col items-center bg-white p-2 rounded-lg border border-default shadow-2xs">
                 <QrCode value={upiUri} size={64} />
                 <span className="text-[8px] font-bold text-secondary print:text-black uppercase mt-1">Instant UPI Pay</span>
@@ -232,19 +227,19 @@ export function ModernBrandTemplate({ invoice, company, settings }: InvoiceTempl
                   <td className="py-3 px-2 text-right font-mono font-bold text-primary print:text-black whitespace-nowrap">
                     {parseFloat(it.quantity).toFixed(0)} <span className="font-normal text-secondary print:text-black text-[11px]">{it.uom}</span>
                   </td>
-                  <td className="py-3 px-2 text-right font-mono text-primary print:text-black">
+                  <td className="py-3 px-2 text-right font-mono text-primary print:text-black whitespace-nowrap">
                     <MoneyText amount={it.unitPrice} />
                   </td>
-                  <td className="py-3 px-2 text-right font-mono text-secondary print:text-black">
+                  <td className="py-3 px-2 text-right font-mono text-secondary print:text-black whitespace-nowrap">
                     {disc > 0 ? `${disc.toFixed(1)}%` : '—'}
                   </td>
-                  <td className="py-3 px-2 text-right font-mono font-semibold text-primary print:text-black">
+                  <td className="py-3 px-2 text-right font-mono font-semibold text-primary print:text-black whitespace-nowrap">
                     <MoneyText amount={it.taxableAmount} />
                   </td>
-                  <td className="py-3 px-2 text-right font-mono text-secondary print:text-black">
+                  <td className="py-3 px-2 text-right font-mono text-secondary print:text-black whitespace-nowrap">
                     {parseFloat(it.gstRatePercent)}%
                   </td>
-                  <td className="py-3 px-2 text-right font-mono font-bold text-primary print:text-black">
+                  <td className="py-3 px-2 text-right font-mono font-bold text-primary print:text-black whitespace-nowrap">
                     <MoneyText amount={it.totalAmount} />
                   </td>
                 </tr>

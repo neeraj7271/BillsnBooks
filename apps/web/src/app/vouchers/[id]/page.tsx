@@ -149,7 +149,7 @@ export default function VoucherDetailsPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <div className="flex items-center gap-2 flex-wrap">
             {voucher.linkedInvoice && (
               <Button variant="outline" size="sm" asChild leftIcon={<FileText className="h-3.5 w-3.5" />}>
                 <Link href={`/invoices/${voucher.linkedInvoice.id}`}>Open Invoice {voucher.linkedInvoice.invoiceNumber}</Link>

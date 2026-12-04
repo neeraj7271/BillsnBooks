@@ -16,7 +16,7 @@ import { ImportRowOrmEntity } from './import-row.orm-entity';
 import { ImportBatchStatus, ImportType, ColumnMappingConfig } from '@platform/shared-types';
 
 @Entity('import_batches')
-@Index(['tenantId', 'companyId', 'fileHashSha256'], { unique: true })
+@Index(['tenantId', 'companyId', 'fileHashSha256'])
 export class ImportBatchOrmEntity {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

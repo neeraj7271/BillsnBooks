@@ -169,7 +169,7 @@
 @media print {
   @page {
     size: A4 portrait;
-    margin: 0;
+    margin: 10mm;
   }
 
   /* Force hide all app chrome, navigation, headers, sidebars, buttons, tooltips */
@@ -233,6 +233,8 @@
     display: block !important;
     width: 100% !important;
     max-width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
     margin: 0 !important;
     padding: 0 !important;
     overflow: visible !important;
@@ -241,14 +243,17 @@
     background: transparent !important;
   }
 
-  /* The printable invoice sheet with built-in statutory margins (suppresses browser URL/date header) */
+  /* The printable invoice sheet */
   #printable-invoice,
   .printable-document {
     display: block !important;
+    position: static !important;
     width: 100% !important;
     max-width: 100% !important;
-    margin: 0 auto !important;
-    padding: 10mm 12mm !important;
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
     box-sizing: border-box !important;
     border: none !important;
     box-shadow: none !important;
@@ -287,13 +292,9 @@
     print-color-adjust: exact !important;
   }
 
-  /* Prevent pagination breaks inside key invoice tables and sections */
-  .printable-document,
+  /* Prevent pagination breaks inside key invoice rows and sections */
   .print-avoid-break,
-  table,
-  tr,
-  td,
-  th {
+  tr {
     page-break-inside: avoid !important;
     break-inside: avoid !important;
   }

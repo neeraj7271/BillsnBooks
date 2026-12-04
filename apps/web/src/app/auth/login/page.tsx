@@ -4,7 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { Sparkles, Mail, Lock, ArrowRight, Eye, EyeOff } from 'lucide-react';
 import { Button, Input, Card } from '@platform/ui';
-import { apiClient } from '@/lib/api-client';
+import { apiClient, markSignedIn } from '@/lib/api-client';
 
 export default function LoginPage() {
   const [email, setEmail] = useState('');
@@ -33,8 +33,7 @@ export default function LoginPage() {
         localStorage.setItem('antigravity_user_name', fullName);
         localStorage.setItem('antigravity_user_email', res.user?.email || email);
         if (res.user?.role) localStorage.setItem('antigravity_user_role', res.user.role);
-        if (res.tokens?.accessToken) localStorage.setItem('antigravity_access_token', res.tokens.accessToken);
-        if (res.tokens?.refreshToken) localStorage.setItem('antigravity_refresh_token', res.tokens.refreshToken);
+        markSignedIn();
       }
 
       window.location.href = '/settings/companies';

@@ -10,8 +10,9 @@ import {
   DialogFooter,
   Button,
   Badge,
+  toast,
 } from '@platform/ui';
-import { UploadCloud, FileSpreadsheet, CheckCircle2, ArrowRight, ArrowLeft } from 'lucide-react';
+import { UploadCloud, FileSpreadsheet, CheckCircle2, ArrowRight, ArrowLeft, Download } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 
@@ -30,38 +31,41 @@ export function ImportItemsModal({ open, onOpenChange, onSuccess }: ImportItemsM
   const [progress, setProgress] = useState(0);
   const [completed, setCompleted] = useState(false);
   const [failedCount, setFailedCount] = useState(0);
+  const [parsing, setParsing] = useState(false);
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      const f = e.target.files[0];
-      setFile(f);
-      setError(null);
+  const handleDownloadTemplate = async () => {
+    if (!activeCompanyId) return;
+    setDownloadingTemplate(true);
+    try {
+      await apiClient.downloadImportTemplate('items-master', activeCompanyId);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to download Items Master template');
+    } finally {
+      setDownloadingTemplate(false);
+    }
+  };
 
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        try {
-          const text = event.target?.result as string;
-          const lines = text.split('\n').filter((l) => l.trim().length > 0);
-          if (lines.length <= 1) {
-            setError('CSV must contain a header and at least one row.');
-            return;
-          }
-          const headers = lines[0]!.split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
-          const rows = lines.slice(1).map((line) => {
-            const vals = line.split(',').map((v) => v.trim().replace(/^"|"$/g, ''));
-            const obj: any = {};
-            headers.forEach((h, idx) => {
-              obj[h] = vals[idx] || '';
-            });
-            return obj;
-          });
-          setParsedRows(rows);
-        } catch (err) {
-          setError('Failed to parse CSV file.');
-        }
-      };
-      reader.readAsText(f);
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f || !activeCompanyId) return;
+    setFile(f);
+    setError(null);
+    setParsing(true);
+    try {
+      const res = await apiClient.parseMastersFile(activeCompanyId, f, 'ITEMS_MASTER');
+      if (!res?.rows || res.rows.length === 0) {
+        setError('File must contain a header and at least one item row.');
+        setParsedRows([]);
+        return;
+      }
+      setParsedRows(res.rows);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to parse Excel or CSV file.');
+      setParsedRows([]);
+    } finally {
+      setParsing(false);
     }
   };
 
@@ -126,10 +130,24 @@ export function ImportItemsModal({ open, onOpenChange, onSuccess }: ImportItemsM
     >
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>Import Items & Products Wizard</DialogTitle>
-          <DialogDescription>
-            Bulk import catalog products and professional services with statutory HSN/SAC codes.
-          </DialogDescription>
+          <div className="flex flex-wrap items-start justify-between gap-3 pr-6">
+            <div>
+              <DialogTitle>Import Items &amp; Products Wizard</DialogTitle>
+              <DialogDescription>
+                Bulk import catalog products and professional services with statutory HSN/SAC codes.
+              </DialogDescription>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              loading={downloadingTemplate}
+              onClick={handleDownloadTemplate}
+              leftIcon={<Download className="h-3.5 w-3.5" />}
+            >
+              Download Excel Template
+            </Button>
+          </div>
         </DialogHeader>
 
         {error && (
@@ -147,16 +165,18 @@ export function ImportItemsModal({ open, onOpenChange, onSuccess }: ImportItemsM
               </div>
               <div>
                 <p className="text-sm font-semibold text-primary">
-                  {file ? file.name : 'Choose a CSV file containing items'}
+                  {file ? file.name : 'Choose an Excel (.xlsx) or CSV file containing items'}
                 </p>
-                <p className="text-xs text-muted mt-1">Supports standard CSV with Item Name, SKU, HSN, Rate, GST%</p>
+                <p className="text-xs text-muted mt-1">
+                  Supports the Items Master .xlsx template or CSV with Item Name, SKU, HSN, Rate, GST%
+                </p>
               </div>
 
               <label className="cursor-pointer">
-                <input type="file" accept=".csv" onChange={handleFileChange} className="hidden" />
+                <input type="file" accept=".xlsx,.csv" onChange={handleFileChange} className="hidden" />
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-subtle bg-surface px-4 py-2 text-xs font-semibold text-secondary hover:bg-row-hover shadow-xs">
                   <FileSpreadsheet className="h-3.5 w-3.5 text-brand-text" />
-                  Browse Files
+                  {parsing ? 'Parsing file...' : 'Browse Files'}
                 </span>
               </label>
             </div>

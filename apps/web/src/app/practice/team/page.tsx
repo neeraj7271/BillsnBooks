@@ -11,6 +11,7 @@ export default function TeamManagementPage() {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [editMember, setEditMember] = useState<any | null>(null);
   const [inviteLink, setInviteLink] = useState<string | null>(null);
+  const [inviteEmailStatus, setInviteEmailStatus] = useState<{ sent: boolean; to: string } | null>(null);
 
   // Invite form
   const [invEmail, setInvEmail] = useState('');
@@ -49,6 +50,7 @@ export default function TeamManagementPage() {
       permissionRoleId: invPermRoleId || undefined,
     });
     setInviteLink(`${window.location.origin}${res.inviteLink}`);
+    setInviteEmailStatus({ sent: Boolean(res.emailSent), to: invEmail });
     setInvEmail('');
     setInvName('');
     await loadData();
@@ -202,6 +204,13 @@ export default function TeamManagementPage() {
             {inviteLink && (
               <div className="p-3 rounded-xl bg-status-success-subtle text-xs space-y-1">
                 <div className="font-semibold text-status-success-text">Invite Link Ready (joins this firm):</div>
+                {inviteEmailStatus && (
+                  <div className="text-secondary" data-testid="invite-email-status">
+                    {inviteEmailStatus.sent
+                      ? `Invitation emailed to ${inviteEmailStatus.to}.`
+                      : `The invitation email was not sent. Copy the link below and share it with ${inviteEmailStatus.to}.`}
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                   <input readOnly value={inviteLink} data-testid="invite-magic-link" className="w-full bg-surface px-2 py-1 rounded border border-default font-mono text-[11px]" />
                   <Button type="button" size="xs" variant="outline" onClick={() => navigator.clipboard?.writeText(inviteLink)}>

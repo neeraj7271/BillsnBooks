@@ -137,7 +137,7 @@ export function InvoiceCustomizerDialog({
     setSignatoryTitle(initialSettings['document.authorized_signatory_title'] || 'Authorised Signatory');
 
     setShowQrCode(initialSettings['document.show_qr_code'] !== false);
-    setUpiId(initialSettings['document.upi_id'] || 'acme@hdfcbank');
+    setUpiId(initialSettings['document.upi_id'] || '');
 
     setTerms(initialSettings['document.terms_and_conditions'] || DEFAULT_TERMS);
   }, [open, initialSettings]);

@@ -15,6 +15,7 @@ import {
   Pencil,
   Download,
   Lock,
+  FileMinus,
 } from 'lucide-react';
 import {
   Button,
@@ -37,6 +38,7 @@ import { useCompany } from '@/lib/company-context';
 import { useTablePagination } from '@/hooks/use-table-pagination';
 import { useRouter } from 'next/navigation';
 import { NewJvDialog, type EditableVoucher } from './new-jv-dialog';
+import { RaiseNoteDialog } from '../invoices/raise-note-dialog';
 
 interface VoucherEntry {
   id: string;
@@ -97,6 +99,11 @@ export default function VouchersPage() {
 
   // New Journal Voucher (JV) Dialog
   const [newJvOpen, setNewJvOpen] = useState(false);
+
+  // Raise Credit / Debit Note Dialog
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteType, setNoteType] = useState<'CREDIT_NOTE' | 'DEBIT_NOTE'>('CREDIT_NOTE');
+  const [noteVoucherId, setNoteVoucherId] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     loadAll();
@@ -306,6 +313,22 @@ export default function VouchersPage() {
             Edit
           </Button>
 
+          {row.status === 'POSTED' && !row.reversalOfId && (row.voucherType === 'SALES' || row.voucherType === 'PURCHASE') && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setNoteType(row.voucherType === 'PURCHASE' ? 'DEBIT_NOTE' : 'CREDIT_NOTE');
+                setNoteVoucherId(row.id);
+                setNoteOpen(true);
+              }}
+              leftIcon={<FileMinus className="h-3 w-3" />}
+              title={row.voucherType === 'PURCHASE' ? 'Raise Debit Note against this purchase' : 'Raise Credit Note against this sale'}
+            >
+              {row.voucherType === 'PURCHASE' ? 'Debit Note' : 'Credit Note'}
+            </Button>
+          )}
+
           {row.status === 'POSTED' && row.canReverse && row.canEdit !== false && (
             <Button
               variant="outline"
@@ -411,6 +434,20 @@ export default function VouchersPage() {
                     <DropdownMenuItem onClick={() => setNewJvOpen(true)}>
                       <Plus className="h-3.5 w-3.5 mr-2" /> Journal Voucher (JV)
                     </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => {
+                        setNoteType('CREDIT_NOTE');
+                        setNoteVoucherId(undefined);
+                        setNoteOpen(true);
+                      }}
+                    >
+                      <FileMinus className="h-3.5 w-3.5 mr-2" /> Credit / Debit Note
+                    </DropdownMenuItem>
+                    <DropdownMenuItem asChild>
+                      <Link href="/purchases/new" className="flex items-center w-full">
+                        <Plus className="h-3.5 w-3.5 mr-2" /> Purchase Bill
+                      </Link>
+                    </DropdownMenuItem>
                     <DropdownMenuItem asChild>
                       <Link href="/banking" className="flex items-center w-full">
                         <Plus className="h-3.5 w-3.5 mr-2" /> Bank Contra / Transfer
@@ -452,6 +489,8 @@ export default function VouchersPage() {
                   { label: 'Contra (CV)', value: 'CONTRA' },
                   { label: 'Sales (SV)', value: 'SALES' },
                   { label: 'Purchase (PUR)', value: 'PURCHASE' },
+                  { label: 'Credit Note (CN)', value: 'CREDIT_NOTE' },
+                  { label: 'Debit Note (DN)', value: 'DEBIT_NOTE' },
                 ]}
               />
 
@@ -531,6 +570,14 @@ export default function VouchersPage() {
         ledgers={ledgers}
         companyId={activeCompanyId}
         onSuccess={loadAll}
+      />
+
+      <RaiseNoteDialog
+        open={noteOpen}
+        onOpenChange={setNoteOpen}
+        defaultNoteType={noteType}
+        defaultVoucherId={noteVoucherId}
+        onSuccess={() => loadAll()}
       />
     </>
   );

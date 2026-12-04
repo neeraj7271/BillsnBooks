@@ -1,7 +1,7 @@
 @media print {
   @page {
-    size: A4;
-    margin: 15mm;
+    size: A4 portrait;
+    margin: 10mm;
   }
   body {
     -webkit-print-color-adjust: exact;

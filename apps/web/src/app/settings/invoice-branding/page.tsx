@@ -133,7 +133,7 @@ export default function InvoiceBrandingSettingsPage() {
       setSignatoryTitle(s['document.authorized_signatory_title'] || 'Authorised Signatory');
 
       setShowQrCode(s['document.show_qr_code'] !== false);
-      setUpiId(s['document.upi_id'] || 'acme@hdfcbank');
+      setUpiId(s['document.upi_id'] || '');
 
       setTerms(s['document.terms_and_conditions'] || DEFAULT_TERMS);
     } catch (err: unknown) {

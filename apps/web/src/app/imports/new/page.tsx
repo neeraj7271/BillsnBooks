@@ -3,7 +3,7 @@ import { logger } from '@/lib/logger';
 
 import React, { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Badge } from '@platform/ui';
+import { Badge, Button, toast } from '@platform/ui';
 import { BackButton } from '@/components/back-button';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
@@ -32,6 +32,13 @@ function NewImportWizard() {
   const [bankLedgerId, setBankLedgerId] = useState<string>('');
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [masterResult, setMasterResult] = useState<{
+    masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER';
+    totalParsed: number;
+    createdParties: number;
+    createdItems: number;
+    skipped: string[];
+  } | null>(null);
 
   // Step 2
   const [batchData, setBatchData] = useState<any | null>(null);
@@ -86,7 +93,18 @@ function NewImportWizard() {
     }
     setUploading(true);
     setUploadError(null);
+    setMasterResult(null);
     try {
+      if (importType === 'PARTIES_MASTER' || importType === 'ITEMS_MASTER') {
+        const res = await apiClient.importMastersFile(activeCompanyId, file, importType);
+        setMasterResult(res);
+        setFile(null);
+        const created = importType === 'PARTIES_MASTER' ? res.createdParties : res.createdItems;
+        toast.success(
+          `Imported ${created} ${importType === 'PARTIES_MASTER' ? 'parties' : 'items'} (${res.skipped.length} skipped as duplicates).`,
+        );
+        return;
+      }
       const res = await apiClient.uploadImportFile(activeCompanyId, file, importType, bankLedgerId || undefined);
       setBatchData(res.batch);
       setDetectedHeaders(res.detectedHeaders || []);
@@ -144,6 +162,34 @@ function NewImportWizard() {
       {mappingError && currentStep === 2 && (
         <div role="alert" className="p-3 rounded-xl bg-status-danger-subtle border border-status-danger text-xs text-status-danger-text font-medium">
           {mappingError}
+        </div>
+      )}
+
+      {masterResult && (
+        <div className="p-4 rounded-xl bg-status-success-subtle border border-status-success text-xs text-status-success-text flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-semibold">
+              {masterResult.masterType === 'PARTIES_MASTER' ? 'Parties Master' : 'Items Master'} Import Complete
+            </div>
+            <div className="mt-0.5">
+              Created{' '}
+              <strong>
+                {masterResult.masterType === 'PARTIES_MASTER'
+                  ? masterResult.createdParties
+                  : masterResult.createdItems}
+              </strong>{' '}
+              of {masterResult.totalParsed} rows ({masterResult.skipped.length} existing skipped).
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              router.push(masterResult.masterType === 'PARTIES_MASTER' ? '/parties' : '/items')
+            }
+          >
+            View {masterResult.masterType === 'PARTIES_MASTER' ? 'Parties' : 'Items'}
+          </Button>
         </div>
       )}
 

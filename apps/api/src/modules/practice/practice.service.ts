@@ -38,37 +38,74 @@ export class PracticeService {
   // CLIENT MANAGEMENT
   // ==========================================
 
-  async listClients(tenantId: string): Promise<FirmClientDto[]> {
+  async listClients(
+    tenantId: string,
+    opts?: { search?: string; page?: number; limit?: number; paginated?: boolean },
+  ): Promise<any> {
     return this.uow.executeInTransaction(async (qr) => {
-      const clients = await qr.manager
+      const search = opts?.search?.trim() || '';
+      const usePagination = Boolean(opts?.paginated || opts?.page !== undefined);
+      const page = Math.max(1, Number(opts?.page || 1));
+      const limit = opts?.limit !== undefined
+        ? Math.min(Math.max(1, Number(opts.limit)), 200)
+        : usePagination
+        ? 25
+        : undefined;
+
+      const qb = qr.manager
         .createQueryBuilder(FirmClientOrmEntity, 'c')
         .leftJoinAndSelect('c.company', 'comp')
-        .where('c.tenant_id = :tenantId', { tenantId })
-        .orderBy('c.created_at', 'DESC')
-        .getMany();
+        .where('c.tenant_id = :tenantId', { tenantId });
 
-      const taskCounts = await qr.manager
-        .createQueryBuilder(ComplianceTaskOrmEntity, 't')
-        .select('t.client_id', 'clientId')
-        .addSelect('COUNT(t.id)', 'count')
-        .where('t.tenant_id = :tenantId', { tenantId })
-        .andWhere("t.status != 'FILED'")
-        .groupBy('t.client_id')
-        .getRawMany();
+      if (search) {
+        const pattern = `%${search}%`;
+        qb.andWhere(
+          `(c.client_code ILIKE :pattern OR c.primary_contact_name ILIKE :pattern OR c.primary_contact_email ILIKE :pattern OR c.primary_contact_phone ILIKE :pattern OR comp.legal_name ILIKE :pattern OR comp.trade_name ILIKE :pattern OR comp.pan_encrypted ILIKE :pattern)`,
+          { pattern },
+        );
+      }
 
-      const docCounts = await qr.manager
-        .createQueryBuilder(ClientDocumentRequestOrmEntity, 'd')
-        .select('d.client_id', 'clientId')
-        .addSelect('COUNT(d.id)', 'count')
-        .where('d.tenant_id = :tenantId', { tenantId })
-        .andWhere("d.status = 'REQUESTED'")
-        .groupBy('d.client_id')
-        .getRawMany();
+      qb.orderBy('c.created_at', 'DESC');
+
+      let total = 0;
+      if (usePagination) {
+        total = await qb.getCount();
+        qb.skip((page - 1) * (limit as number)).take(limit as number);
+      } else if (limit !== undefined) {
+        qb.take(limit);
+      }
+
+      const clients = await qb.getMany();
+      const clientIds = clients.map((c) => c.id);
+
+      const taskCounts = clientIds.length
+        ? await qr.manager
+            .createQueryBuilder(ComplianceTaskOrmEntity, 't')
+            .select('t.client_id', 'clientId')
+            .addSelect('COUNT(t.id)', 'count')
+            .where('t.tenant_id = :tenantId', { tenantId })
+            .andWhere('t.client_id IN (:...clientIds)', { clientIds })
+            .andWhere("t.status != 'FILED'")
+            .groupBy('t.client_id')
+            .getRawMany()
+        : [];
+
+      const docCounts = clientIds.length
+        ? await qr.manager
+            .createQueryBuilder(ClientDocumentRequestOrmEntity, 'd')
+            .select('d.client_id', 'clientId')
+            .addSelect('COUNT(d.id)', 'count')
+            .where('d.tenant_id = :tenantId', { tenantId })
+            .andWhere('d.client_id IN (:...clientIds)', { clientIds })
+            .andWhere("d.status = 'REQUESTED'")
+            .groupBy('d.client_id')
+            .getRawMany()
+        : [];
 
       const taskMap = new Map(taskCounts.map((r) => [r.clientId, parseInt(r.count, 10)]));
       const docMap = new Map(docCounts.map((r) => [r.clientId, parseInt(r.count, 10)]));
 
-      return clients.map((c) => ({
+      const mapped: FirmClientDto[] = clients.map((c) => ({
         id: c.id,
         tenantId: c.tenantId,
         companyId: c.companyId,
@@ -87,6 +124,18 @@ export class PracticeService {
         createdAt: c.createdAt.toISOString(),
         updatedAt: c.updatedAt.toISOString(),
       }));
+
+      if (usePagination) {
+        const pageSize = limit as number;
+        return {
+          items: mapped,
+          total,
+          page,
+          pageSize,
+          totalPages: Math.max(1, Math.ceil(total / pageSize)),
+        };
+      }
+      return mapped;
     });
   }
 

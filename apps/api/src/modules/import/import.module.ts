@@ -15,6 +15,7 @@ import { LedgerOrmEntity } from '../../infrastructure/persistence/entities/ledge
 import { PartyOrmEntity } from '../../infrastructure/persistence/entities/party.orm-entity';
 import { ItemOrmEntity } from '../../infrastructure/persistence/entities/item.orm-entity';
 import { VoucherModule } from '../voucher/voucher.module';
+import { RuleEngineModule } from '../rule-engine/rule-engine.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { VoucherModule } from '../voucher/voucher.module';
       ItemOrmEntity,
     ]),
     VoucherModule,
+    RuleEngineModule,
   ],
   controllers: [ImportController],
   providers: [

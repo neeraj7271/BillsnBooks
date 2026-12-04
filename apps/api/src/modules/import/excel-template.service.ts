@@ -512,6 +512,132 @@ export class ExcelTemplateService {
   }
 
   // --- Styling Utilities ---
+  public async generateMissingLedgersTemplate(
+    items: Array<{
+      name: string;
+      createAs: string;
+      bookingMode?: string;
+      gstin?: string;
+      stateCode?: string;
+      ledgerGroupName?: string;
+      sampleNarration?: string;
+    }>,
+    ledgerGroupNames: string[],
+    isBankStatement = false,
+  ): Promise<Buffer> {
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'Antigravity Accounting Platform';
+    workbook.created = new Date();
+
+    const sheet = workbook.addWorksheet('Parties & Ledgers');
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+    sheet.columns = [
+      { header: 'Name*', key: 'name', width: 32 },
+      {
+        header: isBankStatement
+          ? 'Party Type* (CUSTOMER/VENDOR/BOTH)'
+          : 'Create As* (CUSTOMER/VENDOR/BOTH/LEDGER)',
+        key: 'createAs',
+        width: 34,
+      },
+      { header: 'Booking Mode', key: 'bookingMode', width: 16 },
+      { header: 'Trade Name', key: 'tradeName', width: 24 },
+      { header: 'Registration Type (REGULAR/COMPOSITION/UNREGISTERED/OVERSEAS)', key: 'registrationType', width: 34 },
+      { header: 'GSTIN', key: 'gstin', width: 18 },
+      { header: 'PAN', key: 'pan', width: 14 },
+      { header: 'Currency', key: 'currency', width: 10 },
+      { header: 'Email', key: 'email', width: 24 },
+      { header: 'Phone', key: 'phone', width: 16 },
+      { header: 'Billing Address', key: 'billingAddressLine1', width: 30 },
+      { header: 'City', key: 'billingCity', width: 16 },
+      { header: 'State Code (e.g. 27)', key: 'stateCode', width: 18 },
+      { header: 'Pincode', key: 'billingPincode', width: 12 },
+      { header: 'Credit Limit', key: 'creditLimit', width: 14 },
+      { header: 'Payment Terms (Days)', key: 'paymentTermsDays', width: 18 },
+      ...(!isBankStatement
+        ? [
+            { header: 'Ledger Group (for LEDGER)', key: 'ledgerGroup', width: 26 },
+            { header: 'Ledger Code', key: 'code', width: 14 },
+            { header: 'Opening Balance', key: 'openingBalance', width: 16 },
+            { header: 'Tally Ledger Name', key: 'tallyLedgerName', width: 24 },
+            { header: 'GST Tax Type (CGST/SGST/IGST/CESS)', key: 'gstTaxType', width: 24 },
+            { header: 'GST Rate %', key: 'gstRate', width: 12 },
+          ]
+        : []),
+      { header: 'Sample Narration (Reference)', key: 'sampleNarration', width: 38 },
+    ];
+    this.styleHeaderRow(sheet);
+
+    const rowsToWrite = items.length
+      ? items
+      : [
+          {
+            name: 'Example Vendor Pvt Ltd',
+            createAs: 'VENDOR',
+            bookingMode: 'PAYMENT',
+            gstin: '',
+            stateCode: '27',
+            ledgerGroupName: ledgerGroupNames[0] || '',
+            sampleNarration: '',
+          },
+        ];
+
+    rowsToWrite.forEach((it) => {
+      sheet.addRow({
+        name: it.name,
+        createAs: it.createAs || 'VENDOR',
+        bookingMode: it.bookingMode || '',
+        tradeName: '',
+        registrationType: it.gstin ? 'REGULAR' : 'UNREGISTERED',
+        gstin: it.gstin || '',
+        pan: it.gstin && it.gstin.length >= 12 ? it.gstin.slice(2, 12) : '',
+        currency: 'INR',
+        email: '',
+        phone: '',
+        billingAddressLine1: '',
+        billingCity: '',
+        stateCode: it.stateCode || '27',
+        billingPincode: '',
+        creditLimit: '',
+        paymentTermsDays: '',
+        ledgerGroup: it.ledgerGroupName || '',
+        code: '',
+        openingBalance: '',
+        tallyLedgerName: '',
+        gstTaxType: '',
+        gstRate: '',
+        sampleNarration: it.sampleNarration || '',
+      });
+    });
+    if (rowsToWrite.length > 0) {
+      this.styleDataRows(sheet, 2, rowsToWrite.length + 1);
+    }
+
+    const refSheet = workbook.addWorksheet('Reference Guide');
+    refSheet.columns = [
+      { header: 'Create As Options', key: 'createAs', width: 26 },
+      { header: 'Registration Types', key: 'regType', width: 24 },
+      { header: 'Booking Modes', key: 'bookingMode', width: 20 },
+      { header: 'Company Ledger Groups', key: 'groups', width: 34 },
+    ];
+    this.styleHeaderRow(refSheet);
+    const createAsOpts = ['CUSTOMER', 'VENDOR', 'BOTH', 'LEDGER'];
+    const regOpts = ['REGULAR', 'COMPOSITION', 'UNREGISTERED', 'OVERSEAS'];
+    const modeOpts = ['PAYMENT', 'EXPENSE', 'RECEIPT', 'INCOME', 'SALES', 'CONTRA'];
+    const maxLen = Math.max(createAsOpts.length, regOpts.length, modeOpts.length, ledgerGroupNames.length);
+    for (let i = 0; i < maxLen; i++) {
+      refSheet.addRow({
+        createAs: createAsOpts[i] || '',
+        regType: regOpts[i] || '',
+        bookingMode: modeOpts[i] || '',
+        groups: ledgerGroupNames[i] || '',
+      });
+    }
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    return Buffer.from(buffer);
+  }
+
   private styleHeaderRow(sheet: ExcelJS.Worksheet): void {
     const headerRow = sheet.getRow(1);
     headerRow.height = 26;

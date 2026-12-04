@@ -10,7 +10,7 @@ export interface FileGetResult {
 }
 
 export interface FileStorageDriver {
-  readonly driverName: 's3' | 'local';
+  readonly driverName: 's3' | 'azure' | 'local';
   put(
     key: string,
     body: Buffer,

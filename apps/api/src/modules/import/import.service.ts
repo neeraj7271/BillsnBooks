@@ -8,12 +8,18 @@ import {
   PartyLedgerLookup,
   ValidationExtras,
   LEDGER_OVERRIDE_KEY,
+  BANK_BOOKING_MODE_KEY,
+  BANK_SPLITS_KEY,
+  BANK_GST_KEY,
+  BANK_PARTY_LEDGER_KEY,
   parseStateCode,
   normalizePartyName,
 } from './import-validation.service';
 import { ensurePartyLedgers } from '../party/party-ledger.helper';
 import { ImportMastersService, BulkResolveMastersDto, MissingMastersScanResult } from './import-masters.service';
 import { VoucherService } from '../voucher/voucher.service';
+import { RuleEngineService } from '../rule-engine/rule-engine.service';
+import { RuleScope } from '../rule-engine/rule-engine.types';
 import { ImportBatchOrmEntity } from '../../infrastructure/persistence/entities/import-batch.orm-entity';
 import { ImportRowOrmEntity } from '../../infrastructure/persistence/entities/import-row.orm-entity';
 import { classifyLedger, loadGroupIndex, loadLedgers, LedgerKind, LedgerLite } from '../reports/report-helpers';
@@ -56,6 +62,7 @@ export class ImportService {
     private readonly validator: ImportValidationService,
     private readonly voucherService: VoucherService,
     private readonly mastersService: ImportMastersService,
+    private readonly ruleEngine: RuleEngineService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -88,19 +95,6 @@ export class ImportService {
     const parsed = await this.fileParser.parseBuffer(fileBuffer, fileName);
 
     return this.uow.executeInTransaction(async (qr: QueryRunner) => {
-      const existing = await qr.manager.findOne(ImportBatchOrmEntity, { where: { tenantId, companyId, fileHashSha256: fileHash } });
-      if (existing) {
-        const [{ posted }] = await qr.query(`SELECT count(*)::int AS posted FROM import_rows WHERE batch_id = $1 AND generated_voucher_id IS NOT NULL`, [existing.id]);
-        if (posted > 0) {
-          throw new ConflictException(
-            `This exact file was already imported (batch ${existing.id.slice(0, 8)}, ${posted} voucher(s) posted, status ${existing.status}). Open that batch instead.`,
-          );
-        }
-        // Nothing from the earlier attempt reached the books: replace it.
-        await qr.manager.delete(ImportRowOrmEntity, { batchId: existing.id });
-        await qr.manager.delete(ImportBatchOrmEntity, { id: existing.id });
-      }
-
       let finalBranchId = branchId;
       if (finalBranchId) {
         const [b] = await qr.query(`SELECT id FROM branches WHERE id = $1 AND tenant_id = $2 AND company_id = $3`, [finalBranchId, tenantId, companyId]);
@@ -274,21 +268,34 @@ export class ImportService {
     for (const p of prior) existingKeys.set(p.key, `already imported in batch ${String(p.batchId).slice(0, 8)} (row ${p.rowIndex})`);
     if (isSales) {
       const invs: any[] = await qr.query(
-        `SELECT invoice_number FROM invoices WHERE tenant_id = $1 AND company_id = $2 AND status <> 'CANCELLED'`,
+        `SELECT invoice_number FROM invoices WHERE tenant_id = $1 AND company_id = $2 AND status <> 'CANCELLED' AND (document_type IS NULL OR document_type IN ('TAX_INVOICE', 'CREDIT_NOTE'))`,
         [tenantId, companyId],
       );
       for (const i of invs) {
         const key = [ImportType.SALES_REGISTER, String(i.invoice_number).toUpperCase().replace(/\s+/g, ''), ''].join('|');
         if (!existingKeys.has(key)) existingKeys.set(key, 'already exists as an invoice in Billing');
       }
+    } else if (isPurchase) {
+      const bills: any[] = await qr.query(
+        `SELECT invoice_number, party_gstin_snapshot, party_name_snapshot FROM invoices WHERE tenant_id = $1 AND company_id = $2 AND status <> 'CANCELLED' AND document_type = 'PURCHASE_INVOICE'`,
+        [tenantId, companyId],
+      );
+      for (const b of bills) {
+        const partyKey = b.party_gstin_snapshot || normalizePartyName(b.party_name_snapshot || '');
+        const key = [ImportType.PURCHASE_REGISTER, String(b.invoice_number).toUpperCase().replace(/\s+/g, ''), partyKey].join('|');
+        if (!existingKeys.has(key)) existingKeys.set(key, 'already exists as a purchase bill in Purchases');
+      }
     }
+
+    const scope = (batch.importType || 'SALES_REGISTER') as RuleScope;
+    const mappingRules = await this.ruleEngine.loadCompanyRules(qr, tenantId, companyId, scope);
 
     return {
       posting: await this.postingLedgers(qr, tenantId, companyId),
       companyState,
       knownLedgers,
       existingKeys,
-      extras: { allowedLedgerIds: allowed, financialYears: fys, lockedPeriods: locked, bankLedgerId },
+      extras: { allowedLedgerIds: allowed, financialYears: fys, lockedPeriods: locked, bankLedgerId, mappingRules },
     };
   }
 
@@ -479,7 +486,33 @@ export class ImportService {
           if (!value) throw new BadRequestException('Choose a ledger.');
           const ctx = await this.buildContext(qr, tenantId, companyId, batch);
           if (!ctx.extras.allowedLedgerIds?.has(value)) throw new BadRequestException('That ledger cannot be used for this import (not found in this company or wrong type).');
-          for (const r of rows) r.rawData = { ...r.rawData, [LEDGER_OVERRIDE_KEY]: value };
+          const targetLed = ctx.knownLedgers.find((l) => l.id === value);
+          const scope = (batch.importType || 'SALES_REGISTER') as RuleScope;
+          for (const r of rows) {
+            r.rawData = { ...r.rawData, [LEDGER_OVERRIDE_KEY]: value };
+            const rawText =
+              batch.importType === ImportType.BANK_STATEMENT
+                ? String(r.parsedData?.narration ?? r.parsedData?.partyName ?? '').trim()
+                : String(r.parsedData?.partyName ?? r.parsedData?.partyGstin ?? '').trim();
+            if (rawText) {
+              const direction = r.parsedData?.bankDirection as 'DEBIT' | 'CREDIT' | undefined;
+              await this.ruleEngine.learnWithQr(qr, tenantId, companyId, null, {
+                scope,
+                fieldType: 'ledger',
+                referenceId: r.id,
+                rawText,
+                conditions: batch.importType === ImportType.BANK_STATEMENT && direction ? { direction } : {},
+                finalActions: {
+                  targetLedgerId: value,
+                  targetLedgerName: targetLed?.name || null,
+                  bookingMode: (r.parsedData as any)?.bankBookingMode || null,
+                },
+                suggestedActions: r.matchedLedgerId ? { targetLedgerId: r.matchedLedgerId } : null,
+                suggestedSource: (r.parsedData as any)?.ruleMatch?.source || null,
+                userAction: r.matchedLedgerId === value ? 'accepted' : 'corrected',
+              });
+            }
+          }
           break;
         }
         case 'placeOfSupply': {
@@ -540,6 +573,54 @@ export class ImportService {
       row.rawData = raw;
       await qr.manager.save(ImportRowOrmEntity, row);
       await qr.manager.save(ImportBatchOrmEntity, batch);
+
+      if (
+        patch?.rememberRule !== false &&
+        !(Array.isArray(raw[BANK_SPLITS_KEY]) && raw[BANK_SPLITS_KEY].length > 0) &&
+        (patch?.ledgerId !== undefined ||
+          patch?.bankBookingMode !== undefined ||
+          patch?.bankPartyLedgerId !== undefined ||
+          patch?.rememberRule === true)
+      ) {
+        const isBankBatch = batch.importType === ImportType.BANK_STATEMENT;
+        const targetLedgerId = raw[LEDGER_OVERRIDE_KEY] || row.matchedLedgerId || null;
+        const rawText = isBankBatch
+          ? String(patch?.narration ?? row.parsedData?.narration ?? row.parsedData?.partyName ?? '').trim()
+          : String(patch?.partyName ?? row.parsedData?.partyName ?? row.parsedData?.partyGstin ?? '').trim();
+        const direction = row.parsedData?.bankDirection as 'DEBIT' | 'CREDIT' | undefined;
+        if (targetLedgerId && rawText) {
+          const targetLed = ctx.knownLedgers.find((l) => l.id === targetLedgerId);
+          const prevRuleMatch = (row.parsedData as any)?.ruleMatch;
+          const prevLedgerId = row.matchedLedgerId || null;
+          const prevMode = (row.parsedData as any)?.bankBookingMode || null;
+          const nextMode = isBankBatch && raw[BANK_BOOKING_MODE_KEY] ? String(raw[BANK_BOOKING_MODE_KEY]) : null;
+          const userAction =
+            prevLedgerId === targetLedgerId && (!isBankBatch || prevMode === nextMode) ? 'accepted' : 'corrected';
+          await this.ruleEngine.learnWithQr(qr, tenantId, companyId, null, {
+            scope: (batch.importType || 'SALES_REGISTER') as RuleScope,
+            fieldType: 'ledger',
+            referenceId: row.id,
+            rawText,
+            conditions: isBankBatch && direction ? { direction } : {},
+            finalActions: {
+              targetLedgerId,
+              targetLedgerName: targetLed?.name || null,
+              ...(isBankBatch
+                ? {
+                    bookingMode: nextMode,
+                    partyLedgerId: raw[BANK_PARTY_LEDGER_KEY] ? String(raw[BANK_PARTY_LEDGER_KEY]) : null,
+                  }
+                : {}),
+            },
+            suggestedActions: prevLedgerId
+              ? { targetLedgerId: prevLedgerId, ...(isBankBatch ? { bookingMode: prevMode } : {}) }
+              : null,
+            suggestedSource: prevRuleMatch?.source || null,
+            userAction,
+          });
+        }
+      }
+
       await this.revalidateBatch(qr, tenantId, companyId, batch);
       return (await qr.manager.findOne(ImportRowOrmEntity, { where: { id: rowId, tenantId } }))!;
     });
@@ -577,6 +658,29 @@ export class ImportService {
       }
       if (id) raw[LEDGER_OVERRIDE_KEY] = id;
       else delete raw[LEDGER_OVERRIDE_KEY];
+    }
+    if (patch.bankBookingMode !== undefined) {
+      if (patch.bankBookingMode) raw[BANK_BOOKING_MODE_KEY] = String(patch.bankBookingMode);
+      else delete raw[BANK_BOOKING_MODE_KEY];
+    }
+    if (patch.bankSplits !== undefined) {
+      if (Array.isArray(patch.bankSplits) && patch.bankSplits.length > 0) raw[BANK_SPLITS_KEY] = patch.bankSplits;
+      else delete raw[BANK_SPLITS_KEY];
+    }
+    if (patch.bankGst !== undefined) {
+      if (patch.bankGst && (Number(patch.bankGst.cgst || 0) > 0 || Number(patch.bankGst.sgst || 0) > 0 || Number(patch.bankGst.igst || 0) > 0)) {
+        raw[BANK_GST_KEY] = patch.bankGst;
+      } else {
+        delete raw[BANK_GST_KEY];
+      }
+    }
+    if (patch.bankPartyLedgerId !== undefined) {
+      const pid = patch.bankPartyLedgerId ? String(patch.bankPartyLedgerId) : '';
+      if (pid && !ctx.extras.allowedLedgerIds?.has(pid)) {
+        throw new BadRequestException('That party ledger cannot be used for this row.');
+      }
+      if (pid) raw[BANK_PARTY_LEDGER_KEY] = pid;
+      else delete raw[BANK_PARTY_LEDGER_KEY];
     }
     return raw;
   }
@@ -889,6 +993,10 @@ export class ImportService {
           const voucher = await this.postRow(tenantId, companyId, userId, claimed, row, L, bankLedgerId);
           await this.uow.executeInTransaction(async (qr) => {
             await qr.manager.update(ImportRowOrmEntity, { id: row.id, tenantId }, { generatedVoucherId: voucher.id });
+            const matchedRuleId = (row.parsedData as any)?.ruleMatch?.ruleId;
+            if (matchedRuleId) {
+              await this.ruleEngine.recordConfirmByRuleId(qr, matchedRuleId);
+            }
           });
           postedCount++;
         } catch (err: any) {
@@ -930,10 +1038,10 @@ export class ImportService {
   }
 
   /**
-   * The voucher a row will become: type, financial year and balanced entries.
+   * The voucher(s) a row will become: type, financial year and balanced entries.
    * Shared by posting and by the preview so they can never disagree.
    */
-  private buildPlan(
+  private buildPlans(
     batch: ImportBatchOrmEntity,
     d: any,
     matchedLedgerId: string | null,
@@ -952,26 +1060,144 @@ export class ImportService {
     const igst = money(d.igstAmount);
     const total = money(d.totalAmount);
     const roundOff = total.minus(taxable.plus(cgst).plus(sgst).plus(igst));
-    const entries: { ledgerId: string; entryType: EntryType; amount: string; narration?: string }[] = [];
-    const add = (ledgerId: string | null, entryType: EntryType, amt: Decimal, narration: string, what: string) => {
-      if (amt.isZero()) return;
-      if (!ledgerId) throw new Error(`No ${what} ledger is set up for this company.`);
-      if (amt.isNegative()) {
-        amt = amt.negated();
-        entryType = entryType === EntryType.DEBIT ? EntryType.CREDIT : EntryType.DEBIT;
-      }
-      entries.push({ ledgerId, entryType, amount: amt.toFixed(4), narration });
+
+    const makeEntries = () => {
+      const list: { ledgerId: string; entryType: EntryType; amount: string; narration?: string }[] = [];
+      const add = (ledgerId: string | null, entryType: EntryType, amt: Decimal, narration: string, what: string) => {
+        if (amt.isZero()) return;
+        if (!ledgerId) throw new Error(`No ${what} ledger is set up for this company.`);
+        if (amt.isNegative()) {
+          amt = amt.negated();
+          entryType = entryType === EntryType.DEBIT ? EntryType.CREDIT : EntryType.DEBIT;
+        }
+        list.push({ ledgerId, entryType, amount: amt.toFixed(4), narration });
+      };
+      return { list, add };
     };
 
-    let voucherType: VoucherType;
+    const assertBalanced = (list: { entryType: EntryType; amount: string }[]) => {
+      const dr = list.filter((e) => e.entryType === EntryType.DEBIT).reduce((s, e) => s.plus(e.amount), new Decimal(0));
+      const cr = list.filter((e) => e.entryType === EntryType.CREDIT).reduce((s, e) => s.plus(e.amount), new Decimal(0));
+      if (!dr.equals(cr) || dr.isZero()) throw new Error(`Voucher would be unbalanced (Dr ${dr.toFixed(2)} / Cr ${cr.toFixed(2)}).`);
+    };
+
+    const ref = d.voucherNumber ? ` - ${batch.importType === ImportType.BANK_STATEMENT ? 'Ref' : 'Inv'} #${d.voucherNumber}` : '';
+    const baseNarration = `Import ${batch.id.substring(0, 8)}${ref}${d.narration && batch.importType !== ImportType.BANK_STATEMENT ? ` - ${d.narration}` : ''}`.slice(0, 440);
+
     if (batch.importType === ImportType.BANK_STATEMENT) {
       if (!bankLedgerId) throw new Error('No bank account selected for this statement.');
       const moneyIn = d.bankDirection === 'CREDIT';
-      voucherType = moneyIn ? VoucherType.RECEIPT : VoucherType.PAYMENT;
+      const mode = d.bankBookingMode || (moneyIn ? 'RECEIPT' : 'PAYMENT');
       const text = d.narration || d.partyName || 'Bank statement entry';
-      add(bankLedgerId, moneyIn ? EntryType.DEBIT : EntryType.CREDIT, total, text, 'bank');
-      add(matchedLedgerId, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, total, text, 'counter');
-    } else if (batch.importType === ImportType.PURCHASE_REGISTER) {
+      const splits: Array<{
+        ledgerId: string;
+        amount: number;
+        gstRate?: number;
+        gstMode?: 'INTRA' | 'INTER';
+        tdsLedgerId?: string;
+        tdsAmount?: number;
+        note?: string;
+      }> = Array.isArray(d.bankSplits) ? d.bankSplits : [];
+      const partyId: string | null = d.bankPartyLedgerId && d.bankPartyLedgerId !== matchedLedgerId ? String(d.bankPartyLedgerId) : d.bankPartyLedgerId && splits.length > 0 ? String(d.bankPartyLedgerId) : null;
+
+      const emitSplitLines = (add: ReturnType<typeof makeEntries>['add']) => {
+        for (const sp of splits) {
+          const spGross = money(sp.amount);
+          const spTds = money(sp.tdsAmount || 0);
+          const spNote = sp.note || text;
+          const gstRate = Number(sp.gstRate || 0);
+          if (gstRate > 0) {
+            const divisor = new Decimal(1).plus(new Decimal(gstRate).div(100));
+            const spTaxable = spGross.div(divisor).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+            const spTax = spGross.minus(spTaxable);
+            add(sp.ledgerId, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, spTaxable, spNote, 'split account');
+            if (sp.gstMode === 'INTER') {
+              add(moneyIn ? L.igstOut : L.igstIn, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, spTax, moneyIn ? 'Output IGST' : 'Input IGST', 'IGST');
+            } else {
+              const half = spTax.div(2).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+              const other = spTax.minus(half);
+              add(moneyIn ? L.cgstOut : L.cgstIn, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, half, moneyIn ? 'Output CGST' : 'Input CGST', 'CGST');
+              add(moneyIn ? L.sgstOut : L.sgstIn, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, other, moneyIn ? 'Output SGST' : 'Input SGST', 'SGST');
+            }
+          } else {
+            add(sp.ledgerId, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, spGross, spNote, 'split account');
+          }
+          if (spTds.gt(0)) {
+            add(sp.tdsLedgerId || null, moneyIn ? EntryType.DEBIT : EntryType.CREDIT, spTds, `TDS (${spNote})`, 'TDS');
+          }
+        }
+      };
+
+      const hasSingleGst = !!(d.bankGst && (Number(d.bankGst.cgst || 0) > 0 || Number(d.bankGst.sgst || 0) > 0 || Number(d.bankGst.igst || 0) > 0));
+      const emitSingleCounter = (add: ReturnType<typeof makeEntries>['add']) => {
+        if (hasSingleGst) {
+          const bCgst = money(d.bankGst.cgst || 0);
+          const bSgst = money(d.bankGst.sgst || 0);
+          const bIgst = money(d.bankGst.igst || 0);
+          const baseAmt = total.minus(bCgst).minus(bSgst).minus(bIgst);
+          add(matchedLedgerId, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, baseAmt, text, 'counter');
+          add(moneyIn ? L.cgstOut : L.cgstIn, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, bCgst, moneyIn ? 'Output CGST' : 'Input CGST', 'CGST');
+          add(moneyIn ? L.sgstOut : L.sgstIn, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, bSgst, moneyIn ? 'Output SGST' : 'Input SGST', 'SGST');
+          add(moneyIn ? L.igstOut : L.igstIn, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, bIgst, moneyIn ? 'Output IGST' : 'Input IGST', 'IGST');
+        } else {
+          add(matchedLedgerId, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, total, text, 'counter');
+        }
+      };
+
+      // 2-Voucher Linked Model when a separate Party (Customer/Vendor) is linked to a Book As flow
+      if (partyId && mode !== 'CONTRA') {
+        const hasAnyGst = hasSingleGst || splits.some((sp) => Number(sp.gstRate || 0) > 0);
+        const bookVoucherType =
+          moneyIn && (mode === 'SALES' || hasAnyGst)
+            ? VoucherType.SALES
+            : !moneyIn && hasAnyGst
+            ? VoucherType.PURCHASE
+            : VoucherType.JOURNAL;
+
+        const book = makeEntries();
+        book.add(partyId, moneyIn ? EntryType.DEBIT : EntryType.CREDIT, total, `${text} [Booking]`, 'party');
+        if (splits.length > 0) emitSplitLines(book.add);
+        else emitSingleCounter(book.add);
+        assertBalanced(book.list);
+
+        const settle = makeEntries();
+        settle.add(bankLedgerId, moneyIn ? EntryType.DEBIT : EntryType.CREDIT, total, text, 'bank');
+        settle.add(partyId, moneyIn ? EntryType.CREDIT : EntryType.DEBIT, total, `${text} [Settlement]`, 'party');
+        assertBalanced(settle.list);
+
+        return [
+          { voucherType: bookVoucherType, fy, entries: book.list, narration: `${baseNarration} [Booking]`.slice(0, 500), roundOff: 0 },
+          { voucherType: moneyIn ? VoucherType.RECEIPT : VoucherType.PAYMENT, fy, entries: settle.list, narration: `${baseNarration} [Bank Settlement]`.slice(0, 500), roundOff: 0 },
+        ];
+      }
+
+      // 1-Voucher Model (normal Receipt/Payment/Contra or direct Bank Expense/Income/Sales without separate Party)
+      const voucherType =
+        mode === 'CONTRA'
+          ? VoucherType.CONTRA
+          : mode === 'SALES'
+          ? VoucherType.SALES
+          : mode === 'JOURNAL'
+          ? VoucherType.JOURNAL
+          : mode === 'PAYMENT'
+          ? VoucherType.PAYMENT
+          : mode === 'RECEIPT'
+          ? VoucherType.RECEIPT
+          : moneyIn
+          ? VoucherType.RECEIPT
+          : VoucherType.PAYMENT;
+
+      const single = makeEntries();
+      single.add(bankLedgerId, moneyIn ? EntryType.DEBIT : EntryType.CREDIT, total, text, 'bank');
+      if (splits.length > 0) emitSplitLines(single.add);
+      else emitSingleCounter(single.add);
+      assertBalanced(single.list);
+      return [{ voucherType, fy, entries: single.list, narration: baseNarration.slice(0, 500), roundOff: 0 }];
+    }
+
+    const { list, add } = makeEntries();
+    let voucherType: VoucherType;
+    if (batch.importType === ImportType.PURCHASE_REGISTER) {
       voucherType = VoucherType.PURCHASE;
       add(L.purchase, EntryType.DEBIT, taxable, `Purchase (HSN: ${d.hsnCode || 'N/A'})`, 'Purchase');
       add(L.cgstIn, EntryType.DEBIT, cgst, 'Input CGST', 'Input CGST');
@@ -988,14 +1214,8 @@ export class ImportService {
       add(L.igstOut, EntryType.CREDIT, igst, 'Output IGST', 'Output IGST');
       add(L.roundOff, EntryType.CREDIT, roundOff, 'Round off', 'Round Off');
     }
-
-    const dr = entries.filter((e) => e.entryType === EntryType.DEBIT).reduce((s, e) => s.plus(e.amount), new Decimal(0));
-    const cr = entries.filter((e) => e.entryType === EntryType.CREDIT).reduce((s, e) => s.plus(e.amount), new Decimal(0));
-    if (!dr.equals(cr) || dr.isZero()) throw new Error(`Voucher would be unbalanced (Dr ${dr.toFixed(2)} / Cr ${cr.toFixed(2)}).`);
-
-    const ref = d.voucherNumber ? ` - ${batch.importType === ImportType.BANK_STATEMENT ? 'Ref' : 'Inv'} #${d.voucherNumber}` : '';
-    const narration = `Import ${batch.id.substring(0, 8)}${ref}${d.narration && batch.importType !== ImportType.BANK_STATEMENT ? ` - ${d.narration}` : ''}`.slice(0, 500);
-    return { voucherType, fy, entries, narration, roundOff: roundOff.toNumber() };
+    assertBalanced(list);
+    return [{ voucherType, fy, entries: list, narration: baseNarration.slice(0, 500), roundOff: roundOff.toNumber() }];
   }
 
   private async postRow(
@@ -1008,22 +1228,27 @@ export class ImportService {
     bankLedgerId: string | null,
   ) {
     if (!batch.branchId) throw new Error('Batch has no branch.');
-    const plan = this.buildPlan(batch, row.parsedData || {}, row.matchedLedgerId, L, bankLedgerId);
-    return this.voucherService.createAndPostVoucher(
-      tenantId,
-      companyId,
-      userId,
-      {
-        branchId: batch.branchId,
-        financialYearId: plan.fy.id,
-        voucherType: plan.voucherType,
-        voucherDate: row.parsedData.date,
-        narration: plan.narration,
-        series: 'IMPORT',
-        entries: plan.entries,
-      } as any,
-      `IMPORT_${batch.id}_${row.id}`,
-    );
+    const plans = this.buildPlans(batch, row.parsedData || {}, row.matchedLedgerId, L, bankLedgerId);
+    let lastVoucher: any = null;
+    for (let idx = 0; idx < plans.length; idx++) {
+      const plan = plans[idx];
+      lastVoucher = await this.voucherService.createAndPostVoucher(
+        tenantId,
+        companyId,
+        userId,
+        {
+          branchId: batch.branchId,
+          financialYearId: plan.fy.id,
+          voucherType: plan.voucherType,
+          voucherDate: row.parsedData.date,
+          narration: plan.narration,
+          series: 'IMPORT',
+          entries: plan.entries,
+        } as any,
+        `IMPORT_${batch.id}_${row.id}${idx > 0 ? `_V${idx + 1}` : ''}`,
+      );
+    }
+    return lastVoucher;
   }
 
   /**
@@ -1076,14 +1301,21 @@ export class ImportService {
         }
       }
 
-      let plan: any = null;
+      let plans: any[] | null = null;
       let planError: string | null = null;
       try {
-        plan = this.buildPlan(batch, parsed, matched, ctx.posting, ctx.extras.bankLedgerId || null);
+        plans = this.buildPlans(batch, parsed, matched, ctx.posting, ctx.extras.bankLedgerId || null);
       } catch (e: any) {
         planError = e?.message || 'Cannot build the voucher.';
       }
       const name = (id: string | null) => (id ? ctx.posting.names.get(id) || ctx.knownLedgers.find((k) => k.id === id)?.name || 'Unknown ledger' : null);
+      const mapPlan = (p: any) => ({
+        voucherType: p.voucherType,
+        financialYear: p.fy.start + ' to ' + p.fy.end,
+        narration: p.narration,
+        entries: p.entries.map((e: any) => ({ ledgerId: e.ledgerId, ledgerName: name(e.ledgerId), side: e.entryType, amount: Number(e.amount), narration: e.narration })),
+      });
+      const mappedPlans = plans ? plans.map(mapPlan) : null;
       return {
         rowId: row.id,
         rowIndex: row.rowIndex,
@@ -1094,16 +1326,256 @@ export class ImportService {
         errorReasons: reasons,
         company: { name: company[0]?.legalName || '', gstin: branch?.gstin || null, stateCode: ctx.companyState, branch: branch?.name || null },
         document: { ...parsed, matchedLedgerId: matched, matchedLedgerName: name(matched) },
-        voucher: plan
-          ? {
-              voucherType: plan.voucherType,
-              financialYear: plan.fy.start + ' to ' + plan.fy.end,
-              narration: plan.narration,
-              entries: plan.entries.map((e: any) => ({ ledgerId: e.ledgerId, ledgerName: name(e.ledgerId), side: e.entryType, amount: Number(e.amount), narration: e.narration })),
-            }
-          : null,
+        voucher: mappedPlans ? mappedPlans[0] : null,
+        vouchers: mappedPlans,
         voucherError: planError,
       };
     });
+  }
+
+  async getMissingLedgersTemplateData(tenantId: string, companyId: string, batchId: string) {
+    return this.uow.executeInTransaction(async (qr: QueryRunner) => {
+      const batch = await this.loadBatch(qr, tenantId, companyId, batchId);
+      const rows = await qr.manager.find(ImportRowOrmEntity, {
+        where: { batchId: batch.id, tenantId },
+        order: { rowIndex: 'ASC' },
+      });
+      const groups: Array<{ id: string; name: string }> = await qr.query(
+        `SELECT id, name FROM ledger_groups WHERE tenant_id = $1 AND company_id = $2 ORDER BY name ASC`,
+        [tenantId, companyId],
+      );
+      const byKey = new Map<string, any>();
+      for (const r of rows) {
+        const isFuzzyOnly = (r.parsedData as any)?.ruleMatch?.source === 'fuzzy_master';
+        if (r.generatedVoucherId || (r.matchedLedgerId && !isFuzzyOnly)) continue;
+        const d = r.parsedData || ({} as any);
+        const name = String(d.ruleMatch?.extractedKey || d.extractedKey || d.partyName || d.narration || '').trim();
+        if (!name) continue;
+        const k = name.toLowerCase();
+        if (byKey.has(k)) continue;
+        const dir = d.bankDirection;
+        const defaultGroup =
+          groups.find((g) =>
+            dir === 'CREDIT' ? /indirect\s*income|sales|revenue/i.test(g.name) : /indirect\s*expense|expense/i.test(g.name),
+          ) || groups[0];
+        byKey.set(k, {
+          name,
+          createAs: dir === 'CREDIT' ? 'CUSTOMER' : 'VENDOR',
+          bookingMode: d.bankBookingMode || '',
+          gstin: d.partyGstin || '',
+          stateCode: d.placeOfSupply || '27',
+          ledgerGroupName: defaultGroup?.name || '',
+          sampleNarration: String(d.narration || name),
+        });
+      }
+      return {
+        items: Array.from(byKey.values()),
+        ledgerGroupNames: groups.map((g) => g.name),
+        isBankStatement: batch.importType === ImportType.BANK_STATEMENT,
+      };
+    });
+  }
+
+  async parseBulkLedgersFile(tenantId: string, companyId: string, batchId: string, fileBuffer: Buffer, fileName: string) {
+    const parsed = await this.fileParser.parseBuffer(fileBuffer, fileName);
+    const groups: Array<{ id: string; name: string }> = await this.uow.executeInTransaction(async (qr: QueryRunner) => {
+      await this.loadBatch(qr, tenantId, companyId, batchId);
+      return qr.query(
+        `SELECT id, name FROM ledger_groups WHERE tenant_id = $1 AND company_id = $2 ORDER BY name ASC`,
+        [tenantId, companyId],
+      );
+    });
+
+    const pick = (row: Record<string, any>, ...prefixes: string[]): string => {
+      for (const p of prefixes) {
+        const pLow = p.toLowerCase();
+        for (const [k, v] of Object.entries(row)) {
+          const kLow = k.toLowerCase().trim();
+          if (kLow === pLow || kLow.startsWith(pLow)) {
+            const val = String(v ?? '').trim();
+            if (val) return val;
+          }
+        }
+      }
+      return '';
+    };
+
+    const items = parsed.allRows
+      .map((row: Record<string, any>, idx: number) => {
+        const name = pick(row, 'name*', 'name', 'party / ledger name', 'party name', 'ledger name');
+        if (!name) return null;
+        const rawCreateAs = pick(row, 'create as', 'type').toUpperCase();
+        const createAs: 'CUSTOMER' | 'VENDOR' | 'BOTH' | 'LEDGER' =
+          rawCreateAs === 'CUSTOMER' || rawCreateAs === 'VENDOR' || rawCreateAs === 'BOTH' || rawCreateAs === 'LEDGER'
+            ? rawCreateAs
+            : 'VENDOR';
+        const gstin = pick(row, 'gstin').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
+        const rawPan = pick(row, 'pan').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+        const pan = rawPan || (gstin.length >= 12 ? gstin.slice(2, 12) : '');
+        const rawState = pick(row, 'state code', 'state');
+        const stateCode =
+          parseStateCode(rawState) ||
+          (gstin.length >= 2 ? parseStateCode(gstin.slice(0, 2)) : null) ||
+          '27';
+        const rawGroup = pick(row, 'ledger group', 'group');
+        const matchedGroup = rawGroup
+          ? groups.find((g) => g.name.toLowerCase().trim() === rawGroup.toLowerCase().trim()) ||
+            groups.find((g) => g.name.toLowerCase().includes(rawGroup.toLowerCase().trim()))
+          : groups[0];
+        const rawReg = pick(row, 'registration type', 'registration').toUpperCase();
+        const registrationType = ['REGULAR', 'COMPOSITION', 'UNREGISTERED', 'OVERSEAS'].includes(rawReg)
+          ? rawReg
+          : gstin
+          ? 'REGULAR'
+          : 'UNREGISTERED';
+        return {
+          key: `upload-${idx}-${name.toLowerCase()}`,
+          selected: true,
+          createAs,
+          name,
+          tradeName: pick(row, 'trade name'),
+          registrationType,
+          gstin,
+          pan,
+          currency: pick(row, 'currency') || 'INR',
+          email: pick(row, 'email'),
+          phone: pick(row, 'phone'),
+          billingAddressLine1: pick(row, 'billing address', 'address'),
+          billingCity: pick(row, 'city'),
+          stateCode,
+          billingPincode: pick(row, 'pincode', 'pin').slice(0, 6),
+          creditLimit: pick(row, 'credit limit'),
+          paymentTermsDays: pick(row, 'payment terms'),
+          groupId: matchedGroup?.id || groups[0]?.id || '',
+          code: pick(row, 'ledger code', 'code'),
+          openingBalance: pick(row, 'opening balance'),
+          tallyLedgerName: pick(row, 'tally ledger name', 'tally name'),
+          gstTaxType: pick(row, 'gst tax type').toUpperCase(),
+          gstRate: pick(row, 'gst rate'),
+          bookingMode: pick(row, 'booking mode').toUpperCase(),
+          sampleNarration: pick(row, 'sample narration') || name,
+          rowCount: 1,
+        };
+      })
+      .filter(Boolean);
+
+    return { items, totalParsed: items.length };
+  }
+
+  async parseMasterExcel(
+    fileBuffer: Buffer,
+    fileName: string,
+    masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER',
+  ): Promise<{ rows: Record<string, any>[]; totalParsed: number }> {
+    const parsed = await this.fileParser.parseBuffer(fileBuffer, fileName);
+    const pick = (row: Record<string, any>, ...keys: string[]) => {
+      for (const k of keys) {
+        const match = Object.keys(row).find((rk) =>
+          rk.toLowerCase().replace(/[^a-z0-9]/g, '').includes(k.toLowerCase().replace(/[^a-z0-9]/g, '')),
+        );
+        if (match && row[match] !== undefined && row[match] !== null && String(row[match]).trim() !== '') {
+          return String(row[match]).trim();
+        }
+      }
+      return '';
+    };
+
+    if (masterType === 'PARTIES_MASTER') {
+      const rows = (parsed.allRows || [])
+        .map((row: Record<string, any>) => {
+          const name = pick(row, 'party name', 'name');
+          if (!name) return null;
+          const rawType = pick(row, 'party type', 'type').toUpperCase();
+          const partyType = rawType === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
+          const gstin = pick(row, 'gstin').toUpperCase();
+          const pan = pick(row, 'pan').toUpperCase();
+          const stateRaw = pick(row, 'state code', 'state');
+          const stateCode = gstin
+            ? gstin.slice(0, 2)
+            : stateRaw.replace(/\D/g, '').padStart(2, '0') || '27';
+          return {
+            name,
+            partyType,
+            gstin,
+            pan,
+            stateCode,
+            email: pick(row, 'email'),
+            phone: pick(row, 'phone'),
+            address1: pick(row, 'address'),
+            city: pick(row, 'city'),
+            pincode: pick(row, 'pincode'),
+            creditLimit: Number(pick(row, 'credit limit') || 0),
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => Boolean(r));
+      return { rows, totalParsed: rows.length };
+    }
+
+    const rows = (parsed.allRows || [])
+      .map((row: Record<string, any>) => {
+        const name = pick(row, 'item name', 'name');
+        if (!name) return null;
+        const rawType = pick(row, 'item type', 'type').toUpperCase();
+        const itemType = rawType === 'SERVICE' || rawType === 'SERVICES' ? 'SERVICES' : 'GOODS';
+        const hsnSacCode = pick(row, 'hsn', 'sac');
+        const uom = pick(row, 'unit', 'uqc', 'uom') || (itemType === 'SERVICES' ? 'HRS' : 'NOS');
+        const gstRatePercent = Number(pick(row, 'default tax rate', 'gst', 'tax rate') || 18);
+        const defaultUnitPrice = Number(
+          pick(row, 'default sales price', 'unit price', 'sales price', 'rate') || 0,
+        );
+        const purchasePrice = Number(pick(row, 'default purchase price', 'purchase price') || 0);
+        const itemCode = pick(row, 'sku', 'item code', 'code');
+        return {
+          name,
+          itemCode,
+          itemType,
+          hsnSacCode,
+          uom,
+          gstRatePercent,
+          defaultUnitPrice,
+          purchasePrice,
+        };
+      })
+      .filter((r): r is NonNullable<typeof r> => Boolean(r));
+    return { rows, totalParsed: rows.length };
+  }
+
+  async importMasterExcel(
+    tenantId: string,
+    companyId: string,
+    fileBuffer: Buffer,
+    fileName: string,
+    masterType: 'PARTIES_MASTER' | 'ITEMS_MASTER',
+  ) {
+    const { rows, totalParsed } = await this.parseMasterExcel(fileBuffer, fileName, masterType);
+    if (rows.length === 0) {
+      throw new BadRequestException('No valid rows found in the uploaded file.');
+    }
+
+    if (masterType === 'PARTIES_MASTER') {
+      const res = await this.mastersService.bulkResolveMasters(tenantId, companyId, {
+        parties: rows.map((r) => ({
+          name: r.name,
+          partyType: r.partyType as any,
+          gstin: r.gstin || undefined,
+          stateCode: r.stateCode || '27',
+        })),
+        items: [],
+      });
+      return { masterType, totalParsed, ...res };
+    }
+
+    const res = await this.mastersService.bulkResolveMasters(tenantId, companyId, {
+      parties: [],
+      items: rows.map((r) => ({
+        name: r.name,
+        itemType: r.itemType as any,
+        hsnSac: r.hsnSacCode || undefined,
+        uqc: r.uom || 'NOS',
+        taxRate: r.gstRatePercent ?? 18,
+        price: r.defaultUnitPrice || r.purchasePrice || 0,
+      })),
+    });
+    return { masterType, totalParsed, ...res };
   }
 }

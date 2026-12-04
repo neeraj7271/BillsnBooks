@@ -400,19 +400,25 @@ export default function ItemsPage() {
             },
             searchPlaceholder: 'Search by name, SKU or HSN...',
             filters: (
-              <Select
-                size="sm"
-                value={filterType}
-                onValueChange={(val) => {
-                  setFilterType(val);
-                  setItemsPage(1);
-                }}
-                options={[
-                  { label: 'All Items', value: 'ALL' },
-                  { label: 'Goods Only', value: 'GOODS' },
-                  { label: 'Services Only', value: 'SERVICES' },
-                ]}
-              />
+              <div className="flex items-center gap-1.5 p-1 bg-surface-sunken rounded-xl shrink-0 sm:ml-auto">
+                {(['ALL', 'GOODS', 'SERVICES'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => {
+                      setFilterType(t);
+                      setItemsPage(1);
+                    }}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                      filterType === t
+                        ? 'bg-surface text-primary shadow-xs'
+                        : 'text-muted hover:text-primary'
+                    }`}
+                  >
+                    {t === 'ALL' ? 'All Items' : t === 'GOODS' ? 'Goods Only' : 'Services Only'}
+                  </button>
+                ))}
+              </div>
             ),
           }}
           data={filteredItems}

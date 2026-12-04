@@ -29,7 +29,24 @@ export class VoucherService {
     dto: CreateVoucherDto,
     idempotencyKey?: string,
   ): Promise<Voucher> {
-    return this.uow.executeInTransaction(async (qr: QueryRunner) => {
+    return this.uow.executeInTransaction((qr: QueryRunner) =>
+      this.postVoucherWithin(qr, tenantId, companyId, userId, dto, idempotencyKey),
+    );
+  }
+
+  /**
+   * Post a voucher inside the caller's transaction, so a document and the
+   * voucher it generates commit or roll back together.
+   */
+  async postVoucherWithin(
+    qr: QueryRunner,
+    tenantId: string,
+    companyId: string,
+    userId: string,
+    dto: CreateVoucherDto,
+    idempotencyKey?: string,
+  ): Promise<Voucher> {
+    {
       // 1. Idempotency Check
       if (idempotencyKey) {
         const existing = await qr.manager.findOne(VoucherOrmEntity, {
@@ -58,14 +75,30 @@ export class VoucherService {
 
       // 2. Concurrency-safe, gap-free document number allocation via pessimistic lock
       const series = dto.series || 'DEFAULT';
-      const voucherNumber = await this.allocateSequenceNumber(
-        qr,
-        tenantId,
-        companyId,
-        dto.voucherType,
-        series,
-        dto.financialYearId,
-      );
+      let voucherNumber: string;
+      const customVoucherNumber = dto.voucherNumber?.trim();
+      if (customVoucherNumber) {
+        const dup = await qr.manager
+          .createQueryBuilder(VoucherOrmEntity, 'v')
+          .where('v.tenantId = :tenantId', { tenantId })
+          .andWhere('v.companyId = :companyId', { companyId })
+          .andWhere('v.financialYearId = :financialYearId', { financialYearId: dto.financialYearId })
+          .andWhere('LOWER(v.voucherNumber) = LOWER(:num)', { num: customVoucherNumber })
+          .getOne();
+        if (dup) {
+          throw new ConflictException(`Voucher number "${customVoucherNumber}" already exists.`);
+        }
+        voucherNumber = customVoucherNumber;
+      } else {
+        voucherNumber = await this.allocateSequenceNumber(
+          qr,
+          tenantId,
+          companyId,
+          dto.voucherType,
+          series,
+          dto.financialYearId,
+        );
+      }
 
       // 3. Assemble domain aggregate
       const voucherId = crypto.randomUUID();
@@ -139,7 +172,7 @@ export class VoucherService {
       await qr.manager.save(AuditLogOrmEntity, auditLog);
 
       return domainVoucher;
-    });
+    }
   }
 
   async reverseVoucher(
@@ -148,7 +181,25 @@ export class VoucherService {
     userId: string,
     voucherId: string,
   ): Promise<Voucher> {
-    return this.uow.executeInTransaction(async (qr: QueryRunner) => {
+    return this.uow.executeInTransaction((qr: QueryRunner) =>
+      this.reverseVoucherWithin(qr, tenantId, companyId, userId, voucherId),
+    );
+  }
+
+  /**
+   * Reverse a posted voucher inside the caller's transaction. `asOwningDocument`
+   * is for the document that generated the voucher (e.g. a credit note being
+   * cancelled): it may reverse its own voucher, which the vouchers screen may not.
+   */
+  async reverseVoucherWithin(
+    qr: QueryRunner,
+    tenantId: string,
+    companyId: string,
+    userId: string,
+    voucherId: string,
+    opts: { asOwningDocument?: boolean } = {},
+  ): Promise<Voucher> {
+    {
       const existingOrm = await qr.manager.findOne(VoucherOrmEntity, {
         where: { id: voucherId, tenantId, companyId },
         relations: ['entries'],
@@ -160,9 +211,18 @@ export class VoucherService {
 
       // A voucher owned by an invoice / gateway settlement must be undone from that document,
       // otherwise the document would keep claiming a posting that no longer stands.
+      if (existingOrm.status !== VoucherStatus.POSTED || existingOrm.reversalOfId) {
+        throw new BadRequestException('Only a posted, original voucher can be reversed.');
+      }
       const links = await this.loadLinks(qr, tenantId, [voucherId]);
-      const guard = this.editability(existingOrm, links.invoices.get(voucherId), links.settlements.get(voucherId));
-      if (existingOrm.status === VoucherStatus.POSTED && !existingOrm.reversalOfId && !guard.canEdit) {
+      const notes = links.notes.get(voucherId);
+      const guard = this.editability(
+        existingOrm,
+        opts.asOwningDocument ? null : links.invoices.get(voucherId),
+        links.settlements.get(voucherId),
+        notes,
+      );
+      if (!guard.canEdit) {
         throw new BadRequestException(guard.lockedReason);
       }
 
@@ -234,7 +294,7 @@ export class VoucherService {
       await qr.manager.save(OutboxOrmEntity, outbox);
 
       return reversalDomain;
-    });
+    }
   }
 
   /**
@@ -273,7 +333,12 @@ export class VoucherService {
       if (!originalOrm) throw new NotFoundException(`Voucher ${voucherId} not found`);
 
       const links = await this.loadLinks(qr, tenantId, [voucherId]);
-      const state = this.editability(originalOrm, links.invoices.get(voucherId), links.settlements.get(voucherId));
+      const state = this.editability(
+        originalOrm,
+        links.invoices.get(voucherId),
+        links.settlements.get(voucherId),
+        links.notes.get(voucherId),
+      );
       if (!state.canEdit) throw new BadRequestException(state.lockedReason);
 
       if (!dto.entries || dto.entries.length < 2) {
@@ -594,6 +659,7 @@ export class VoucherService {
       const links = await this.loadLinks(qr, tenantId, [v.id]);
       const invoice = links.invoices.get(v.id);
       const settlement = links.settlements.get(v.id);
+      const notes = links.notes.get(v.id) ?? [];
 
       const [reversedBy] = await qr.query(
         `SELECT id, voucher_number AS "voucherNumber" FROM vouchers WHERE reversal_of_id = $1 AND tenant_id = $2 LIMIT 1`,
@@ -653,9 +719,11 @@ export class VoucherService {
         createdAt: v.createdAt,
         createdByName: creator ? `${creator.firstName} ${creator.lastName}`.trim() : null,
         linkedInvoice: invoice ?? null,
+        // Active credit / debit notes raised against this voucher.
+        linkedNotes: notes,
         importBatchId: imp?.batchId ?? null,
         reconciledCount: recon?.n ?? 0,
-        ...this.editability(v, invoice, settlement),
+        ...this.editability(v, invoice, settlement, notes),
         entries: [...v.entries]
           .sort((a, b) => a.lineIndex - b.lineIndex)
           .map((e) => ({
@@ -688,7 +756,8 @@ export class VoucherService {
   private async loadLinks(qr: QueryRunner, tenantId: string, ids: string[]) {
     const invoices = new Map<string, { id: string; invoiceNumber: string; documentType: string }>();
     const settlements = new Map<string, { settlementId: string }>();
-    if (ids.length === 0) return { invoices, settlements };
+    const notes = new Map<string, { id: string; invoiceNumber: string; documentType: string }[]>();
+    if (ids.length === 0) return { invoices, settlements, notes };
     const inv = await qr.query(
       `SELECT id, voucher_id AS "voucherId", invoice_number AS "invoiceNumber", document_type AS "documentType"
          FROM invoices WHERE tenant_id = $1 AND voucher_id = ANY($2::uuid[])`,
@@ -701,7 +770,19 @@ export class VoucherService {
       [tenantId, ids],
     );
     for (const r of gs) settlements.set(r.voucherId, { settlementId: r.settlementId });
-    return { invoices, settlements };
+    const nt = await qr.query(
+      `SELECT id, original_voucher_id AS "voucherId", invoice_number AS "invoiceNumber", document_type AS "documentType"
+         FROM invoices
+        WHERE tenant_id = $1 AND original_voucher_id = ANY($2::uuid[]) AND status <> 'CANCELLED'
+        ORDER BY invoice_date, invoice_number`,
+      [tenantId, ids],
+    );
+    for (const r of nt) {
+      const list = notes.get(r.voucherId) ?? [];
+      list.push({ id: r.id, invoiceNumber: r.invoiceNumber, documentType: r.documentType });
+      notes.set(r.voucherId, list);
+    }
+    return { invoices, settlements, notes };
   }
 
   /**
@@ -711,15 +792,20 @@ export class VoucherService {
    */
   private editability(
     v: { status: VoucherStatus; reversalOfId?: string | null },
-    invoice?: { invoiceNumber: string } | null,
+    invoice?: { invoiceNumber: string; documentType?: string } | null,
     settlement?: { settlementId: string } | null,
+    notes?: { invoiceNumber: string }[] | null,
   ): { canEdit: boolean; canReverse: boolean; lockedReason: string | null } {
-    const canReverse = v.status === VoucherStatus.POSTED && !v.reversalOfId;
+    const canReverse = v.status === VoucherStatus.POSTED && !v.reversalOfId && !(notes && notes.length);
     let lockedReason: string | null = null;
     if (v.status === VoucherStatus.REVERSED) lockedReason = 'This voucher has been reversed and can no longer be changed.';
     else if (v.status !== VoucherStatus.POSTED) lockedReason = 'Only posted vouchers can be edited.';
     else if (v.reversalOfId) lockedReason = 'This is a reversal entry; it is part of the audit trail and cannot be edited.';
+    else if (invoice && (invoice.documentType === 'CREDIT_NOTE' || invoice.documentType === 'DEBIT_NOTE'))
+      lockedReason = `This voucher was generated by ${invoice.documentType === 'CREDIT_NOTE' ? 'credit' : 'debit'} note ${invoice.invoiceNumber}. Cancel the note instead so both stay in step.`;
     else if (invoice) lockedReason = `This voucher was generated by invoice ${invoice.invoiceNumber}. Edit or cancel the invoice instead so both stay in step.`;
+    else if (notes && notes.length)
+      lockedReason = `${notes.map((n) => n.invoiceNumber).join(', ')} ${notes.length === 1 ? 'adjusts' : 'adjust'} this voucher. Cancel ${notes.length === 1 ? 'that note' : 'those notes'} first.`;
     else if (settlement) lockedReason = `This voucher belongs to payment-gateway settlement ${settlement.settlementId}. Change the settlement instead.`;
     return { canEdit: lockedReason === null, canReverse, lockedReason };
   }
@@ -760,5 +846,58 @@ export class VoucherService {
 
     const paddedNum = String(seq.lastSequence).padStart(seq.padding, '0');
     return `${seq.prefix}${paddedNum}${seq.suffix}`;
+  }
+
+  /**
+   * Read-only preview of the next voucher number that would be allocated for this type/series/FY.
+   */
+  async previewSequenceNumber(
+    tenantId: string,
+    companyId: string,
+    voucherType: VoucherType,
+    series: string,
+    financialYearId: string,
+  ): Promise<string> {
+    return this.uow.executeInTransaction(async (qr) => {
+      const seq = await qr.manager
+        .createQueryBuilder(VoucherSequenceOrmEntity, 'seq')
+        .where('seq.tenantId = :tenantId', { tenantId })
+        .andWhere('seq.companyId = :companyId', { companyId })
+        .andWhere('seq.voucherType = :voucherType', { voucherType })
+        .andWhere('seq.series = :series', { series })
+        .andWhere('seq.financialYearId = :financialYearId', { financialYearId })
+        .getOne();
+
+      const nextNum = seq ? Number(seq.lastSequence) + 1 : 1;
+      const prefix = seq ? seq.prefix : `${voucherType.substring(0, 3)}/`;
+      const padding = seq ? seq.padding : 4;
+      const suffix = seq ? seq.suffix : '';
+      return `${prefix}${String(nextNum).padStart(padding, '0')}${suffix}`;
+    });
+  }
+
+  /**
+   * Checks whether a voucher number is already taken for the company/financial year.
+   */
+  async isVoucherNumberTaken(
+    tenantId: string,
+    companyId: string,
+    voucherNumber: string,
+    financialYearId?: string,
+  ): Promise<boolean> {
+    const trimmed = voucherNumber.trim();
+    if (!trimmed) return false;
+    return this.uow.executeInTransaction(async (qr) => {
+      const qb = qr.manager
+        .createQueryBuilder(VoucherOrmEntity, 'v')
+        .where('v.tenantId = :tenantId', { tenantId })
+        .andWhere('v.companyId = :companyId', { companyId })
+        .andWhere('LOWER(v.voucherNumber) = LOWER(:num)', { num: trimmed });
+      if (financialYearId) {
+        qb.andWhere('v.financialYearId = :financialYearId', { financialYearId });
+      }
+      const existing = await qb.getOne();
+      return Boolean(existing);
+    });
   }
 }

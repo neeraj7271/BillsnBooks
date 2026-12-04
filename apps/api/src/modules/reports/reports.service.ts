@@ -524,14 +524,25 @@ export class ReportsService {
       defaultPeriod: 'THIS_MONTH',
       href: '/reports/general-ledger',
     },
+
+    // --- Statutory GST Returns ---
     {
-      reportKey: 'BRS_STATEMENT',
-      title: 'Bank Reconciliation Statement',
-      category: 'Banking & Liquidity',
-      description: 'Book balance vs bank passbook with uncleared deposits and unpresented cheques.',
-      displayOrder: 8,
+      reportKey: 'GSTR_1',
+      title: 'GSTR-1 (Outward Supplies & HSN)',
+      category: 'Statutory GST',
+      description: 'Table 4 B2B, Table 5 B2CL (> ₹1L), Table 7 B2CS, Table 9B CDNR/CDNUR, and Table 12 HSN summary.',
+      displayOrder: 8.1,
       defaultPeriod: 'THIS_MONTH',
-      href: '/banking',
+      href: '/reports/gst?tab=gstr1',
+    },
+    {
+      reportKey: 'GSTR_3B',
+      title: 'GSTR-3B (Output Tax, RCM & Eligible ITC)',
+      category: 'Statutory GST',
+      description: 'Table 3.1 outward/RCM tax liability, Table 4 Input Tax Credit (ITC), and net GST payable.',
+      displayOrder: 8.2,
+      defaultPeriod: 'THIS_MONTH',
+      href: '/reports/gst?tab=gstr3b',
     },
 
     // --- Purchases & Expenses ---
@@ -1031,13 +1042,14 @@ export class ReportsService {
         .leftJoinAndSelect('item.item', 'product')
         .where('inv.tenant_id = :tenantId', { tenantId })
         .andWhere('inv.company_id = :companyId', { companyId })
-        .andWhere(issuedTaxInvoiceSql('inv'))
+        .andWhere(`inv.status IN ('ISSUED','PAID') AND COALESCE(inv.document_type, 'TAX_INVOICE') IN ('TAX_INVOICE', 'CREDIT_NOTE')`)
         .andWhere('inv.invoice_date >= :from', { from })
         .andWhere('inv.invoice_date <= :to', { to })
         .getMany();
 
       const itemMap = new Map<string, ItemSalesRow>();
       for (const line of invoiceItems) {
+        const sign = line.invoice?.documentType === 'CREDIT_NOTE' ? -1 : 1;
         // The same product sold at two GST rates is shown as two rows.
         const taxRate = Number(line.gstRatePercent ?? 0) || 0;
         const baseKey = line.itemId || line.description || 'unmapped';
@@ -1065,13 +1077,13 @@ export class ReportsService {
         const sgst = Number(line.sgstAmount || 0);
         const igst = Number(line.igstAmount || 0);
         const cess = Number(line.cessAmount || 0);
-        e.quantitySold += Number(line.quantity || 0);
-        e.taxableAmount += Number(line.taxableAmount || 0);
-        e.cgstAmount += cgst;
-        e.sgstAmount += sgst;
-        e.igstAmount += igst;
-        e.totalTax += cgst + sgst + igst + cess;
-        e.totalAmount += Number(line.totalAmount || 0);
+        e.quantitySold += sign * Number(line.quantity || 0);
+        e.taxableAmount += sign * Number(line.taxableAmount || 0);
+        e.cgstAmount += sign * cgst;
+        e.sgstAmount += sign * sgst;
+        e.igstAmount += sign * igst;
+        e.totalTax += sign * (cgst + sgst + igst + cess);
+        e.totalAmount += sign * Number(line.totalAmount || 0);
       }
 
       const raw = Array.from(itemMap.values());

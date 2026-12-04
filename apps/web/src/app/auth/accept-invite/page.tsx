@@ -4,7 +4,7 @@ import React, { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Card, CardContent, Button, Input, FormField, Badge } from '@platform/ui';
 import { UserPlus, Eye, EyeOff } from 'lucide-react';
-import { apiClient } from '@/lib/api-client';
+import { apiClient, markSignedIn } from '@/lib/api-client';
 
 function AcceptInviteContent() {
   const router = useRouter();
@@ -39,9 +39,8 @@ function AcceptInviteContent() {
     setError(null);
     try {
       const res = await apiClient.acceptInvite({ token, firstName, lastName, password });
-      if (res?.tokens?.accessToken) {
-        localStorage.setItem('antigravity_access_token', res.tokens.accessToken);
-        localStorage.setItem('antigravity_refresh_token', res.tokens.refreshToken);
+      if (res?.user) {
+        markSignedIn();
         localStorage.setItem('antigravity_tenant_id', res.user.tenantId);
         localStorage.setItem('antigravity_user_id', res.user.id);
       }

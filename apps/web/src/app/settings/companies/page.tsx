@@ -12,8 +12,11 @@ import {
   ArrowRightLeft,
   CheckCircle2,
   ShieldCheck,
+  Search,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
-import { Button, Badge, Card, CardHeader, CardTitle, CardContent, LoadingState, MonoCopyable, toast } from '@platform/ui';
+import { Button, Badge, Card, CardHeader, CardTitle, CardContent, Input, LoadingState, MonoCopyable, toast } from '@platform/ui';
 import { apiClient } from '@/lib/api-client';
 import { useCompany } from '@/lib/company-context';
 import { CompanyDialog } from './company-dialog';
@@ -29,6 +32,12 @@ export default function CompaniesPage() {
   } = useCompany();
 
   const [companies, setCompanies] = useState<any[]>([]);
+  const [totalCompanies, setTotalCompanies] = useState<number>(0);
+  const [page, setPage] = useState<number>(1);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const pageSize = 24;
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,11 +49,32 @@ export default function CompaniesPage() {
   const [branchModalOpen, setBranchModalOpen] = useState(false);
   const [branchTargetCompanyId, setBranchTargetCompanyId] = useState<string | null>(null);
 
-  const loadCompanies = async () => {
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
+  const loadCompanies = async (targetPage = page, targetSearch = debouncedSearch) => {
     setLoading(true);
     try {
-      const data = await apiClient.listCompanies();
-      setCompanies(data || []);
+      const data = await apiClient.listCompanies({
+        search: targetSearch || undefined,
+        page: targetPage,
+        limit: pageSize,
+        paginated: true,
+      });
+      if (Array.isArray(data)) {
+        setCompanies(data);
+        setTotalCompanies(data.length);
+        setTotalPages(1);
+      } else {
+        setCompanies(data?.items || []);
+        setTotalCompanies(data?.total ?? 0);
+        setTotalPages(data?.totalPages ?? 1);
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load companies';
       setError(msg);
@@ -54,8 +84,8 @@ export default function CompaniesPage() {
   };
 
   useEffect(() => {
-    loadCompanies();
-  }, []);
+    loadCompanies(page, debouncedSearch);
+  }, [page, debouncedSearch]);
 
   const openAddBranch = (companyId: string) => {
     setBranchTargetCompanyId(companyId);
@@ -94,7 +124,7 @@ export default function CompaniesPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={loadCompanies}
+            onClick={() => loadCompanies()}
             loading={loading}
             leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
           >
@@ -119,7 +149,7 @@ export default function CompaniesPage() {
               Registered Companies
             </div>
             <div className="text-xl font-black text-primary mt-0.5">
-              {companies.length}
+              {totalCompanies}
             </div>
           </div>
           <div className="h-9 w-9 rounded-xl bg-status-info-subtle text-status-info-text flex items-center justify-center">
@@ -168,6 +198,42 @@ export default function CompaniesPage() {
           </button>
         </div>
       )}
+
+      {/* Search & Pagination Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted" />
+          <Input
+            placeholder="Search companies by name, PAN, or GSTIN..."
+            value={searchQuery}
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSearchQuery(e.target.value)}
+            className="pl-9"
+          />
+        </div>
+        {totalPages > 1 && (
+          <div className="flex items-center gap-2 text-xs text-secondary">
+            <span>
+              Page {page} of {totalPages} ({totalCompanies} total)
+            </span>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={page <= 1 || loading}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={page >= totalPages || loading}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        )}
+      </div>
 
       {/* Companies List */}
       <div className="space-y-4">
